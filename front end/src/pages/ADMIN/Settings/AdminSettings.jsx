@@ -386,6 +386,7 @@ function AdminSettings() {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [hasRemoteSettings, setHasRemoteSettings] = useState(false);
+  const [remoteSyncCount, setRemoteSyncCount] = useState(0);
 
   const showStatus = (message, type = "success") => {
     setStatus(message);
@@ -439,15 +440,16 @@ function AdminSettings() {
         setForm((prev) => {
           const mergedRemote = {
             ...remoteSettings,
+            settingsId: remoteSettings.id || prev.settingsId,
             logoDataUrl: remoteSettings.logoDataUrl || prev.logoDataUrl || storedBranding.logoDataUrl || "",
             billingTemplate: remoteSettings.billingTemplate || remoteSettings.opTemplate || remoteSettings.diagnosticTemplate || storedBranding.billingTemplate || storedBranding.opTemplate || storedBranding.diagnosticTemplate || prev.billingTemplate,
             opTemplate: remoteSettings.billingTemplate || remoteSettings.opTemplate || remoteSettings.diagnosticTemplate || storedBranding.billingTemplate || storedBranding.opTemplate || storedBranding.diagnosticTemplate || prev.opTemplate,
             diagnosticTemplate: remoteSettings.billingTemplate || remoteSettings.opTemplate || remoteSettings.diagnosticTemplate || storedBranding.billingTemplate || storedBranding.opTemplate || storedBranding.diagnosticTemplate || prev.diagnosticTemplate,
           };
-          syncBrandingCache({ ...prev, ...mergedRemote, settingsId: remoteSettings.id || prev.settingsId });
           return { ...prev, ...mergedRemote };
         });
         setHasRemoteSettings(true);
+        setRemoteSyncCount((count) => count + 1);
       } else {
         setHasRemoteSettings(false);
       }
@@ -463,6 +465,12 @@ function AdminSettings() {
     loadInvoiceSettings({ quiet: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!remoteSyncCount) return;
+    syncBrandingCache(form);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remoteSyncCount]);
 
   useEffect(() => {
     if (!liveBranding.logoUrl || liveBranding.logoUrl === defaultLogoUrl) return;

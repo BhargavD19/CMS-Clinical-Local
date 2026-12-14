@@ -5,22 +5,31 @@ export const formatPaidDateTime = (value) => {
   return formatUtcDateTimeIST(value, "");
 };
 
-export const PaymentStatusBadge = ({ status = "Paid", className = "" }) => {
+export const formatPaymentStatusLabel = (status = "Paid") => {
   const normalizedStatus = String(status || "Paid").trim();
-  const key = normalizedStatus.toLowerCase();
+  const compactKey = normalizedStatus.toLowerCase().replace(/[\s_-]+/g, "");
 
-  let statusClass = "rc-status-badge-paid";
-  let displayLabel = "PAID";
+  if (["partiallypaid", "partial", "partialpaid"].includes(compactKey)) return "PARTIALLY PAID";
+  if (["paid", "completed", "success", "succeeded", "captured"].includes(compactKey)) return "PAID";
+  if (["pending", "awaitingpayment", "created", "initiated", "draft", "unpaid"].includes(compactKey)) return "PENDING";
+  if (["cancelled", "canceled"].includes(compactKey)) return "CANCELLED";
+  if (["void", "voided"].includes(compactKey)) return "VOIDED";
+  if (["failed", "expired"].includes(compactKey)) return compactKey.toUpperCase();
+  return normalizedStatus.toUpperCase();
+};
 
-  if (key === "pending") {
-    statusClass = "rc-status-badge-pending";
-    displayLabel = "PENDING";
-  } else if (key === "partial") {
+export const PaymentStatusBadge = ({ status = "Paid", className = "" }) => {
+  const displayLabel = formatPaymentStatusLabel(status);
+  const compactKey = displayLabel.toLowerCase().replace(/[\s_-]+/g, "");
+
+  let statusClass = "rc-status-badge-pending";
+
+  if (compactKey === "paid") {
+    statusClass = "rc-status-badge-paid";
+  } else if (compactKey === "partiallypaid") {
     statusClass = "rc-status-badge-partial";
-    displayLabel = "PARTIAL";
-  } else if (key === "cancelled" || key === "canceled") {
+  } else if (["cancelled", "voided", "failed", "expired"].includes(compactKey)) {
     statusClass = "rc-status-badge-cancelled";
-    displayLabel = "CANCELLED";
   }
 
   return (

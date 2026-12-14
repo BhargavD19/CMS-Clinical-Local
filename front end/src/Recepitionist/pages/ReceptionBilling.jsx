@@ -2,11 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import DatePickerField from "../../components/DatePickerField";
 import { Activity, ArrowLeft, CalendarDays, CheckCircle, CreditCard, Edit3, Eye, FileText, FlaskConical, History, Minus, Pill, Plus, Printer, Receipt, RefreshCw, ShieldCheck, Sparkles, Stethoscope, Thermometer, Trash2, X } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { PaymentStatusBadge, PaidStamp, formatPaidDateTime } from "../../components/PaymentStatus";
+import { PaymentStatusBadge, PaidStamp, formatPaidDateTime, formatPaymentStatusLabel } from "../../components/PaymentStatus";
 import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 import { ActionsGroup } from "../../components/ActionsGroup";
 import {
   InvoicePaymentCheckout,
+  ManualPaymentModal,
   OpBillingHeader,
   PatientDoctorBanner,
   BookedAppointmentField,
@@ -624,8 +625,8 @@ const printServiceInvoice = ({
   const invoiceNo = providedInvoiceNo || createInvoiceNo(type === "pharmacy" ? "PH" : "DT");
   const invoiceDate = formatUtcDateTimeIST(createdAt || new Date());
   const printDate = formatUtcDateTimeIST(new Date());
-  const invoicePaymentStatus = String(paymentStatus || "Draft").trim();
-  const isInvoicePaid = invoicePaymentStatus.toLowerCase() === "paid";
+  const invoicePaymentStatus = formatPaymentStatusLabel(paymentStatus || "Draft");
+  const isInvoicePaid = invoicePaymentStatus === "PAID";
   const title = type === "pharmacy" ? "Pharmacy GST Invoice" : "Diagnostic Test GST Invoice";
   const itemHeader = type === "pharmacy" ? "Product / Medicine" : "Diagnostic Test";
   const branding = getClinicInvoiceBranding({ clinicId, clinicName });
@@ -920,11 +921,11 @@ const getBillingPaymentStatus = async (bill) => {
 const hospitalPaymentAttempts = new Map();
 const hospitalPaymentsInFlight = new Map();
 
-const startBillingPayment = async (bill, paymentMode) => {
+const startBillingPayment = async (bill, paymentMode, options = {}) => {
   const billId = getBillingPaymentBillId(bill);
   if (!billId) throw new Error("Bill id is not available for payment.");
 
-  if (String(paymentMode || 'Cash').trim().toLowerCase() !== 'cash') {
+  if (!options.manual && String(paymentMode || 'Cash').trim().toLowerCase() !== 'cash') {
     if (hospitalPaymentsInFlight.has(String(billId))) return hospitalPaymentsInFlight.get(String(billId));
     const payment = (async () => {
       let attempt = hospitalPaymentAttempts.get(String(billId));
@@ -964,9 +965,15 @@ const startBillingPayment = async (bill, paymentMode) => {
     try { return await payment; } finally { hospitalPaymentsInFlight.delete(String(billId)); }
   }
 
+  const payload = {
+    paymentMode: String(paymentMode || "Cash").trim(),
+    ...(options.amount != null ? { amount: Number(options.amount) } : {}),
+    ...(options.referenceNumber ? { referenceNumber: String(options.referenceNumber).trim() } : {}),
+  };
+
   return requestJson(API_ENDPOINTS.billing.payment.replace("{billId}", encodeURIComponent(String(billId))), {
     method: "PATCH",
-    body: JSON.stringify({ paymentMode: String(paymentMode || "Cash").trim() }),
+    body: JSON.stringify(payload),
   });
 };
 
@@ -1493,6 +1500,12 @@ const normalizeServiceBill = (bill = {}) => {
   const cgstAmount = readAmount(bill, ["cgstAmount", "CGSTAmount", "cgst", "CGST"], 0);
   const sgstAmount = readAmount(bill, ["sgstAmount", "SGSTAmount", "sgst", "SGST"], 0);
   const gstAmount = readAmount(bill, ["gstAmount", "GSTAmount", "gst", "GST", "taxAmount", "TaxAmount"], cgstAmount + sgstAmount);
+  const rawStatus = String(bill.paymentStatus || bill.PaymentStatus || bill.status || bill.Status || "").trim().toLowerCase();
+  const paidAmount = readAmount(bill, ["paidAmount", "PaidAmount"], rawStatus === "paid" ? totalAmount : 0);
+  const outstandingAmount = Math.max(
+    0,
+    readAmount(bill, ["outstandingAmount", "OutstandingAmount", "balanceDue", "BalanceDue"], totalAmount - paidAmount)
+  );
   return {
     ...bill,
     type,
@@ -1533,7 +1546,10 @@ const normalizeServiceBill = (bill = {}) => {
     netAmount: readAmount(bill, ["netAmount", "NetAmount"], totalAmount),
     payableAmount: readAmount(bill, ["payableAmount", "PayableAmount"], totalAmount),
     paymentAmount: readAmount(bill, ["paymentAmount", "PaymentAmount"], totalAmount),
-    paidAmount: readAmount(bill, ["paidAmount", "PaidAmount"], totalAmount),
+    paidAmount,
+    PaidAmount: paidAmount,
+    outstandingAmount,
+    OutstandingAmount: outstandingAmount,
     amount: readAmount(bill, ["amount", "Amount"], totalAmount),
     revenue: readAmount(bill, ["revenue", "Revenue"], totalAmount),
   };
@@ -1724,6 +1740,7 @@ function ReceptionBilling() {
   const [fieldErrors, setFieldErrors] = useState({});
   const [invoice, setInvoice] = useState(null);
   const [paymentCheckoutInvoice, setPaymentCheckoutInvoice] = useState(null);
+  const [manualPaymentInvoice, setManualPaymentInvoice] = useState(null);
   const [invoicePaymentInstructions, setInvoicePaymentInstructions] = useState(null);
   const [gatewayStatus, setGatewayStatus] = useState(null);
   useEffect(() => {
@@ -2367,15 +2384,80 @@ function ReceptionBilling() {
     const normalizedStatus = String(rawStatus || "Pending").trim();
     const isPaid = normalizedStatus.toLowerCase() === "paid";
     const paidDate = firstValue(payment.paidDate, payment.PaidDate, payment.completedAt, billData.paidDate, billData.PaidDate, isPaid ? new Date().toISOString() : "");
-    const billType = getServiceBillType(bill) === "pharmacy" || getServiceBillType(billData) === "pharmacy" ? "pharmacy" : "diagnostic";
-    const responseRows = normalizeServiceBillRows(billData, billType);
-    const originalRows = normalizeServiceBillRows(bill, billType);
-    const serviceLineItemAliases = buildServiceLineItemAliases(responseRows.length ? responseRows : originalRows, billType);
+    const resolvedTotalAmount = firstValue(
+      billData.totalAmount,
+      billData.TotalAmount,
+      billData.grandTotal,
+      billData.GrandTotal,
+      billData.netAmount,
+      billData.NetAmount,
+      bill.totalAmount,
+      bill.TotalAmount,
+      bill.grandTotal,
+      bill.GrandTotal,
+      bill.netAmount,
+      bill.NetAmount,
+      bill.amount,
+      bill.Amount,
+      billData.amount,
+      billData.Amount
+    );
+    const rawPaidAmount = firstValue(
+      billData.paidAmount,
+      billData.PaidAmount,
+      billData.totalPaid,
+      billData.TotalPaid,
+      billData.amountPaid,
+      billData.AmountPaid
+    );
+    const rawOutstandingAmount = firstValue(
+      billData.outstandingAmount,
+      billData.OutstandingAmount,
+      billData.balanceDue,
+      billData.BalanceDue,
+      billData.balanceAmount,
+      billData.BalanceAmount,
+      billData.dueAmount,
+      billData.DueAmount
+    );
+    const numericTotal = resolvedTotalAmount !== undefined ? Number(resolvedTotalAmount) : undefined;
+    const numericPaid =
+      rawPaidAmount !== undefined
+        ? Math.max(0, Number(rawPaidAmount))
+        : isPaid && numericTotal !== undefined
+          ? numericTotal
+          : undefined;
+    const numericOutstanding =
+      rawOutstandingAmount !== undefined
+        ? Math.max(0, Number(rawOutstandingAmount))
+        : numericTotal !== undefined && numericPaid !== undefined
+          ? Math.max(0, numericTotal - numericPaid)
+          : undefined;
+    const resolvedType = getServiceBillType(billData) !== "consultation" ? getServiceBillType(billData) : getServiceBillType(bill);
+    const serviceLineItemAliases = resolvedType === "consultation"
+      ? {}
+      : buildServiceLineItemAliases(
+          normalizeServiceBillRows(billData, resolvedType).length
+            ? normalizeServiceBillRows(billData, resolvedType)
+            : normalizeServiceBillRows(bill, resolvedType),
+          resolvedType
+        );
 
     return {
       ...bill,
       ...billData,
       ...serviceLineItemAliases,
+      ...(numericTotal !== undefined ? { totalAmount: numericTotal, TotalAmount: numericTotal, amount: numericTotal, Amount: numericTotal } : {}),
+      ...(numericPaid !== undefined ? { paidAmount: numericPaid, PaidAmount: numericPaid } : {}),
+      ...(numericOutstanding !== undefined ? { outstandingAmount: numericOutstanding, OutstandingAmount: numericOutstanding } : {}),
+      __sourcePath: bill.__sourcePath || billData.__sourcePath || (
+        resolvedType === "pharmacy"
+          ? "Billing/pharmacy"
+          : resolvedType === "diagnostic"
+            ? "Billing/lab"
+            : "Billing/op"
+      ),
+      backendSynced: true,
       payment,
       paymentMode,
       PaymentMode: paymentMode,
@@ -2386,7 +2468,18 @@ function ReceptionBilling() {
       Status: normalizedStatus,
       paidDate,
       PaidDate: paidDate,
-      transactionId: firstValue(payment.transactionId, payment.TransactionId, payment.providerReference, billData.transactionId, billData.TransactionId, bill.transactionId),
+      transactionId: firstValue(
+        payment.transactionId,
+        payment.TransactionId,
+        payment.providerReference,
+        payment.referenceNumber,
+        payment.ReferenceNumber,
+        billData.transactionId,
+        billData.TransactionId,
+        billData.referenceNumber,
+        billData.ReferenceNumber,
+        bill.transactionId
+      ),
       latestPaymentStatusCheckedAt: new Date().toISOString(),
     };
   };
@@ -2432,35 +2525,59 @@ function ReceptionBilling() {
     }
   };
 
-  const recordExistingBillPayment = async (bill) => {
+  const openManualPaymentModal = (bill) => {
     if (paymentInFlight.current || !canCreateBill) return;
     const billId = getBillingPaymentBillId(bill);
     if (!billId) return;
-    const mode = bill.paymentMode || bill.PaymentMode || bill.paymentMethod || "Cash";
-    if (String(mode).toLowerCase() !== 'cash') { setPaymentCheckoutInvoice(bill); return; }
-    if (!window.confirm(`Confirm you have received ${formatCurrency(getSavedBillAmount(bill, 0))} via ${mode} for ${bill.billNumber || bill.invoiceNo || billId}?`)) return;
+    setManualPaymentInvoice(bill);
+  };
+
+  const submitManualBillPayment = async ({ bill, paymentMode, amount, referenceNumber }) => {
+    if (paymentInFlight.current || !canCreateBill) return null;
+    const sourceBill = manualPaymentInvoice ? { ...manualPaymentInvoice, ...bill } : bill;
+    const billId = getBillingPaymentBillId(sourceBill);
+    if (!billId) throw new Error("Bill id is not available for payment.");
+
     paymentInFlight.current = true;
     setRecordingPaymentId(String(billId));
     try {
-      const response = await getBillingPaymentStatus(bill);
-      const freshBill = mergePaymentResponse(bill, response, mode);
-      const paidBill = billingPaymentStatus(response).toLowerCase() === "paid"
-        ? freshBill : await applyBillPayment(freshBill, mode);
-      if (!paidBill) return;
-      const storedBills = storeRecentServiceBill(paidBill);
-      setRecentServiceBills((prev) => mergeRecentServiceBills(prev, storedBills, [paidBill]));
-      setInvoice(paidBill);
-      storeLatestInvoice(paidBill);
+      const paymentResponse = await startBillingPayment(sourceBill, paymentMode, {
+        manual: true,
+        amount,
+        referenceNumber,
+      });
+      const confirmedResponse = await getBillingPaymentStatus(sourceBill).catch(() => paymentResponse);
+      const nextBill = mergePaymentResponse(
+        mergePaymentResponse(sourceBill, paymentResponse, paymentMode),
+        confirmedResponse,
+        paymentMode
+      );
+      const latestStatus = billingPaymentStatus(nextBill).toLowerCase();
+      if (!["paid", "partiallypaid", "partially paid"].includes(latestStatus)) {
+        throw new Error("The backend did not confirm payment status. Refresh the bill and check payment history.");
+      }
+
+      const storedBills = storeRecentServiceBill(nextBill);
+      setRecentServiceBills((prev) => mergeRecentServiceBills(prev, storedBills, [nextBill]));
+      setInvoice(nextBill);
+      storeLatestInvoice(nextBill);
       setPaymentHistoryByBill((current) => {
         const next = { ...current };
         delete next[String(billId)];
         return next;
       });
-      showMessage("Payment recorded. The bill is Paid.", "success", { autoHide: true });
-      toast.success("Payment recorded. The bill is Paid.");
-    } catch (error) {
-      showMessage(error.message || "Unable to record payment.", "error");
-      toast.error(error.message || "Unable to record payment.");
+
+      const remaining = readAmount(
+        nextBill,
+        ["outstandingAmount", "OutstandingAmount", "balanceDue", "BalanceDue"],
+        0
+      );
+      const feedback = latestStatus === "paid" || remaining <= 0
+        ? "Payment recorded. The bill is Paid."
+        : `Partial payment of ${formatCurrency(amount)} recorded. Remaining balance: ${formatCurrency(remaining)}.`;
+      showMessage(feedback, "success", { autoHide: true });
+      toast.success(feedback);
+      return nextBill;
     } finally {
       paymentInFlight.current = false;
       setRecordingPaymentId("");
@@ -2477,8 +2594,11 @@ function ReceptionBilling() {
         setInvoice(nextBill);
         storeLatestInvoice(nextBill);
       }
-      showMessage(`Payment status: ${nextBill.paymentStatus || nextBill.status || "Pending"}`, "success", { autoHide: true });
-      toast.success(`Payment status: ${nextBill.paymentStatus || nextBill.status || "Pending"}`);
+      const statusText = formatPaymentStatusLabel(nextBill.paymentStatus || nextBill.status || "Pending") === "PARTIALLY PAID"
+        ? "Partially Paid"
+        : (nextBill.paymentStatus || nextBill.status || "Pending");
+      showMessage(`Payment status: ${statusText}`, "success", { autoHide: true });
+      toast.success(`Payment status: ${statusText}`);
       return nextBill;
     } catch (error) {
       showMessage(error.message || "Unable to check payment status.", "error");
@@ -3396,12 +3516,20 @@ function ReceptionBilling() {
       getAppointmentPatientGender(selectedAppointment);
     const doctorName = activeInvoice.doctorName || getAppointmentDoctorName(selectedAppointment);
     const status = getInvoiceStatus(activeInvoice);
-    const normalizedPrintStatus = String(status || "Pending").trim();
-    const isPrintPaid = normalizedPrintStatus.toLowerCase() === "paid";
+    const normalizedPrintStatus = formatPaymentStatusLabel(status || "Pending");
+    const isPrintPaid = normalizedPrintStatus === "PAID";
+    const isPrintPartial = normalizedPrintStatus === "PARTIALLY PAID";
+    const printStatusLabel = isPrintPaid ? "Paid" : isPrintPartial ? "Partially Paid" : String(status || "Pending").trim();
     const stampStyle = isPrintPaid
       ? "border: 3px double #10b981; color: #059669; background: rgba(16,185,129,0.08); font-size: 20px; letter-spacing: 2.5px;"
-      : "border: 3px double #f59e0b; color: #b45309; background: rgba(245,158,11,0.08); font-size: 18px; letter-spacing: 2px;";
-    const paymentLineText = isPrintPaid ? "Payment received via" : "Payment initiated via";
+      : isPrintPartial
+        ? "border: 3px double #2563eb; color: #1d4ed8; background: rgba(37,99,235,0.08); font-size: 18px; letter-spacing: 2px;"
+        : "border: 3px double #f59e0b; color: #b45309; background: rgba(245,158,11,0.08); font-size: 18px; letter-spacing: 2px;";
+    const paymentLineText = isPrintPaid
+      ? "Payment received via"
+      : isPrintPartial
+        ? "Partial payment received via"
+        : "Payment initiated via";
     const paymentMode = activeInvoice.paymentMode || form.paymentMode || "-";
     const appointmentId = activeInvoice.appointmentId || form.appointmentId || "-";
     const tokenNumber =
@@ -3781,7 +3909,7 @@ function ReceptionBilling() {
 
             <div class="payment">
               <span>${escapeHtml(paymentLineText)} <strong>${escapeHtml(paymentMode)}</strong></span>
-              <span>Status: <strong>${escapeHtml(status)}</strong></span>
+              <span>Status: <strong>${escapeHtml(printStatusLabel)}</strong></span>
             </div>
 
             <div style="display: inline-block; margin: 16px 0; break-inside: avoid; border-radius: 6px; padding: 4px 14px; font-weight: 900; transform: rotate(-6deg); text-transform: uppercase; z-index: 10; pointer-events: none; ${stampStyle}">${escapeHtml(normalizedPrintStatus)}</div>
@@ -3881,6 +4009,15 @@ function ReceptionBilling() {
 
   return (
     <section className="rc-page rc-billing-page">
+      {manualPaymentInvoice && (
+        <ManualPaymentModal
+          key={`manual-${String(getBillingPaymentBillId(manualPaymentInvoice))}`}
+          invoice={manualPaymentInvoice}
+          canPay={canCreateBill}
+          onClose={() => setManualPaymentInvoice(null)}
+          onSubmit={submitManualBillPayment}
+        />
+      )}
       {paymentCheckoutInvoice && <InvoicePaymentCheckout key={String(getBillingPaymentBillId(paymentCheckoutInvoice))} invoice={paymentCheckoutInvoice} canPay={canCreateBill} initialMethod={paymentCheckoutInvoice?.paymentMode || paymentCheckoutInvoice?.PaymentMode || form.paymentMode} onClose={() => setPaymentCheckoutInvoice(null)} onUpdated={async fresh => {
         const mergedStatus = fresh?.paymentStatus || fresh?.PaymentStatus || fresh?.status || fresh?.Status || paymentCheckoutInvoice?.status || paymentCheckoutInvoice?.paymentStatus || 'Pending';
         const fallbackType = String(fresh?.billingType || paymentCheckoutInvoice?.billingType || 'op').toLowerCase();
@@ -4117,7 +4254,24 @@ function ReceptionBilling() {
                 const canManageBill = hasBackendBillingId(bill) && billType !== "pharmacy" && String(bill.paymentStatus || bill.PaymentStatus || bill.status || bill.Status || "").toLowerCase() !== "paid";
                 const paymentHistoryKey = String(getBillingPaymentBillId(bill) || "");
                 const rawStatus = String(bill.paymentStatus || bill.PaymentStatus || bill.status || bill.Status || "Paid").trim();
-                const isCleared = rawStatus.toLowerCase() === "paid";
+                const paidAmount = Math.max(
+                  0,
+                  readAmount(bill, ["paidAmount", "PaidAmount", "amountPaid", "AmountPaid", "totalPaid", "TotalPaid"], 0)
+                );
+                const outstandingAmount = Math.max(
+                  0,
+                  readAmount(
+                    bill,
+                    ["outstandingAmount", "OutstandingAmount", "balanceDue", "BalanceDue", "balanceAmount", "BalanceAmount", "dueAmount", "DueAmount"],
+                    Math.max(0, amount - paidAmount)
+                  )
+                );
+                const isPartiallyPaid =
+                  ["partial", "partiallypaid", "partially paid"].includes(rawStatus.toLowerCase()) ||
+                  (paidAmount > 0 && outstandingAmount > 0);
+                const effectiveStatus = isPartiallyPaid ? "PartiallyPaid" : rawStatus;
+                const isCleared = effectiveStatus.toLowerCase() === "paid";
+                const isTerminalStatus = ["paid", "cancelled", "canceled", "voided"].includes(effectiveStatus.toLowerCase());
                 return (
                   <article className={`rc-latest-bill-row rc-bill-type-${billType}`} key={`${invoiceNo}-${index}`}>
                     <div className={`rc-latest-bill-pdf rc-instrument-capsule-${billType}`}>
@@ -4152,27 +4306,33 @@ function ReceptionBilling() {
                           <ShieldCheck size={13} /> PAID
                         </span>
                       ) : (
-                        <PaymentStatusBadge status={rawStatus} />
+                        <PaymentStatusBadge status={effectiveStatus} />
                       )}
                     </div>
                     <div className="rc-bill-amount-cell">
                       <b className="rc-bill-amount-text">{formatCurrency(amount)}</b>
+                      {!isCleared && paidAmount > 0 ? (
+                        <div className="rc-bill-amount-breakdown">
+                          <small className="rc-bill-paid-sub">Paid: {formatCurrency(paidAmount)}</small>
+                          <small className="rc-bill-due-sub">Due: {formatCurrency(outstandingAmount)}</small>
+                        </div>
+                      ) : null}
                     </div>
                     <div className="rc-latest-bill-actions">
-                      {rawStatus.toLowerCase() === "pending" && canCreateBill && paymentHistoryKey && (
+                      {!isTerminalStatus && canCreateBill && paymentHistoryKey && (
                         <button
                           type="button"
                           className="rc-payment-refresh-btn"
-                          onClick={() => recordExistingBillPayment(bill)}
+                          onClick={() => openManualPaymentModal(bill)}
                           disabled={Boolean(recordingPaymentId)}
-                          title="Record collected payment"
-                          aria-label="Record collected payment"
+                          title="Record manual payment"
+                          aria-label="Record manual payment"
                         >
                           <CreditCard size={14} />
                           {recordingPaymentId === paymentHistoryKey ? "Recording..." : "Record payment"}
                         </button>
                       )}
-                      {canCreateBill && getBillingPaymentBillId(bill) && !['paid','cancelled','canceled'].includes(String(bill.paymentStatus || bill.PaymentStatus || bill.status || '').toLowerCase()) && <button type="button" className="rc-payment-history-btn" onClick={() => setPaymentCheckoutInvoice(bill)}><CreditCard size={14} />Pay invoice</button>}
+                      {canCreateBill && getBillingPaymentBillId(bill) && !isTerminalStatus && <button type="button" className="rc-payment-history-btn" onClick={() => setPaymentCheckoutInvoice(bill)}><CreditCard size={14} />Pay invoice</button>}
                       <button
                         type="button"
                         className="rc-payment-refresh-btn"
@@ -4240,7 +4400,7 @@ function ReceptionBilling() {
                                 <span>{String(payment.paymentStatus || payment.PaymentStatus || payment.status || payment.Status || "-")}</span>
                                 <span>{formatCurrency(readAmount(payment, ["amount", "Amount", "paidAmount", "PaidAmount", "paymentAmount", "PaymentAmount"], 0))}</span>
                                 <span>{formatUtcDateTimeIST(payment.paidDate || payment.PaidDate || payment.createdAt || payment.CreatedAt || payment.paymentDate || payment.PaymentDate)}</span>
-                                <span>{payment.referenceNumber || payment.ReferenceNumber || payment.transactionId || payment.TransactionId || payment.reference || payment.Reference || "-"}</span>
+                                <span>{payment.transactionId || payment.TransactionId || payment.referenceNumber || payment.ReferenceNumber || payment.reference || payment.Reference || "-"}</span>
                               </div>
                             ))}
                           </div>

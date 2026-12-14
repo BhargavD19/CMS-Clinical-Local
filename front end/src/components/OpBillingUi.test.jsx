@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { InvoicePaymentCheckout } from './OpBillingUi';
+import { InvoicePaymentCheckout, ManualPaymentModal } from './OpBillingUi';
+import { PaymentStatusBadge } from './PaymentStatus';
 import * as api from '../utils/paymentApi';
 
 const mockDesktopNavigator = () => {
@@ -493,5 +494,125 @@ describe('OpBillingUi InvoicePaymentCheckout', () => {
 
     expect(await screen.findByText(/Cashfree gateway is currently disabled or unverified/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Generate UPI QR' })).toBeDisabled();
+  });
+});
+
+describe('OpBillingUi ManualPaymentModal', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test('submits partial Cash payment with optional counter notes and closes modal', async () => {
+    jest.spyOn(api, 'fetchInvoiceForCheckout').mockResolvedValueOnce({
+      id: 4017,
+      invoiceNumber: 'BILL-4017',
+      patientName: 'Swathi',
+      totalAmount: 500,
+      paidAmount: 0,
+      outstandingAmount: 500,
+      status: 'Pending',
+    });
+    jest.spyOn(api, 'fetchHospitalBillingOrders').mockResolvedValueOnce({
+      billingId: 4017,
+      reservedAmount: 0,
+      availableAmount: 500,
+      orders: [],
+      paymentLinks: [],
+    });
+    const onSubmit = jest.fn().mockResolvedValueOnce({});
+    const onClose = jest.fn();
+
+    render(
+      <ManualPaymentModal
+        invoice={{ id: 4017, invoiceNumber: 'BILL-4017', patientName: 'Swathi', totalAmount: 500, paymentMode: 'Cashfree' }}
+        onSubmit={onSubmit}
+        onClose={onClose}
+      />
+    );
+
+    const amountInput = await screen.findByLabelText('Amount received');
+    await waitFor(() => expect(amountInput).toHaveValue(500));
+    expect(screen.getByLabelText('Payment method')).toHaveValue('Cash');
+
+    fireEvent.change(amountInput, { target: { value: '200.00' } });
+    fireEvent.change(screen.getByLabelText('Payment notes (optional)'), {
+      target: { value: 'Cash received at counter' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Record payment' }));
+
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+        paymentMode: 'Cash',
+        amount: 200,
+        referenceNumber: 'Cash received at counter',
+      }));
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  test('requires transaction reference for UPI/Card and respects reserved Cashfree balance', async () => {
+    jest.spyOn(api, 'fetchInvoiceForCheckout').mockResolvedValueOnce({
+      id: 4018,
+      invoiceNumber: 'BILL-4018',
+      patientName: 'Anu',
+      totalAmount: 500,
+      paidAmount: 0,
+      outstandingAmount: 500,
+      status: 'Pending',
+    });
+    jest.spyOn(api, 'fetchHospitalBillingOrders').mockResolvedValueOnce({
+      billingId: 4018,
+      reservedAmount: 300,
+      availableAmount: 200,
+      orders: [],
+      paymentLinks: [],
+    });
+    const onSubmit = jest.fn();
+
+    render(
+      <ManualPaymentModal
+        invoice={{ id: 4018, invoiceNumber: 'BILL-4018', patientName: 'Anu', totalAmount: 500 }}
+        onSubmit={onSubmit}
+        onClose={jest.fn()}
+      />
+    );
+
+    expect(await screen.findByRole('region', { name: 'Reserved online balance' })).toBeInTheDocument();
+    const amountInput = screen.getByLabelText('Amount received');
+    expect(amountInput).toHaveValue(200);
+
+    fireEvent.change(amountInput, { target: { value: '250' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Record payment' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/unreserved balance/i);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.change(amountInput, { target: { value: '200' } });
+    fireEvent.change(screen.getByLabelText('Payment method'), { target: { value: 'UPI' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Record payment' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Transaction reference is required for UPI/i);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  test('PaymentStatusBadge renders PARTIALLY PAID without falling back to PAID', () => {
+    const { rerender } = render(<PaymentStatusBadge status="PartiallyPaid" />);
+    let badge = screen.getByText('PARTIALLY PAID');
+    expect(badge).toHaveClass('rc-status-badge-partial');
+    expect(badge).not.toHaveClass('rc-status-badge-paid');
+
+    rerender(<PaymentStatusBadge status="Partially Paid" />);
+    badge = screen.getByText('PARTIALLY PAID');
+    expect(badge).toHaveClass('rc-status-badge-partial');
+
+    rerender(<PaymentStatusBadge status="Pending" />);
+    badge = screen.getByText('PENDING');
+    expect(badge).toHaveClass('rc-status-badge-pending');
+
+    rerender(<PaymentStatusBadge status="AwaitingVerification" />);
+    badge = screen.getByText('AWAITINGVERIFICATION');
+    expect(badge).not.toHaveClass('rc-status-badge-paid');
+    expect(badge).toHaveClass('rc-status-badge-pending');
+
+    rerender(<PaymentStatusBadge status="Paid" />);
+    expect(screen.getByText('PAID')).toHaveClass('rc-status-badge-paid');
   });
 });

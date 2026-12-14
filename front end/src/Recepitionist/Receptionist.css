@@ -7353,6 +7353,11 @@
 
 /* Amount Cell */
 .rc-bill-amount-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 3px;
   text-align: right;
 }
 
@@ -7362,6 +7367,31 @@
   color: var(--theme-primary-dark);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.2px;
+}
+
+.rc-bill-amount-breakdown {
+  display: flex;
+  flex-direction: column;
+  align-items: inherit;
+  gap: 1px;
+}
+
+.rc-bill-paid-sub,
+.rc-bill-due-sub {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rc-bill-paid-sub {
+  color: #0f766e;
+}
+
+.rc-bill-due-sub {
+  color: #b45309;
 }
 
 /* Actions */
@@ -7453,11 +7483,19 @@
   }
 
   .rc-latest-bills--consultation .rc-latest-bills-table-head > .text-right,
-  .rc-latest-bills--consultation .rc-bill-amount-cell,
   .rc-latest-bills--consultation .rc-latest-bill-actions {
     display: flex;
     align-items: center;
     justify-content: center;
+    text-align: center;
+  }
+
+  .rc-latest-bills--consultation .rc-bill-amount-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
     text-align: center;
   }
 
@@ -7498,7 +7536,17 @@
   justify-self: center;
 }
 
-.rc-latest-bills--diagnostic .rc-bill-amount-cell,
+.rc-latest-bills--diagnostic .rc-bill-amount-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  white-space: nowrap;
+  text-align: right;
+}
+
 .rc-latest-bills--diagnostic .rc-bill-amount-text {
   min-width: 0;
   white-space: nowrap;
@@ -8376,7 +8424,17 @@
     gap: 12px !important;
   }
 
-  .rc-latest-bills--pharmacy .rc-bill-amount-cell,
+  .rc-latest-bills--pharmacy .rc-bill-amount-cell {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: flex-end !important;
+    justify-content: center !important;
+    gap: 3px !important;
+    min-width: 0 !important;
+    white-space: nowrap !important;
+    text-align: right !important;
+  }
+
   .rc-latest-bills--pharmacy .rc-bill-amount-text {
     min-width: 0 !important;
     white-space: nowrap !important;
@@ -8925,11 +8983,20 @@ html body .reception-module .rc-latest-bills--consultation .rc-latest-bill-row {
   box-sizing: border-box;
   width: 100%;
   min-width: 1240px;
-  grid-template-columns: 76px minmax(280px, 1fr) 130px 140px 500px !important;
+  grid-template-columns: 76px minmax(268px, 1fr) 142px 140px 500px !important;
   gap: 10px !important;
 }
 
-html body .reception-module .rc-latest-bills--consultation .rc-bill-amount-cell,
+html body .reception-module .rc-latest-bills--consultation .rc-bill-amount-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  text-align: center;
+  white-space: nowrap;
+}
+
 html body .reception-module .rc-latest-bills--consultation .rc-bill-amount-text {
   white-space: nowrap;
 }
@@ -8978,11 +9045,20 @@ html body .reception-module .rc-latest-bills--diagnostic .rc-latest-bill-row {
   box-sizing: border-box;
   width: 100%;
   min-width: 1240px;
-  grid-template-columns: 76px minmax(280px, 1fr) 130px 140px 500px !important;
+  grid-template-columns: 76px minmax(268px, 1fr) 142px 140px 500px !important;
   gap: 10px !important;
 }
 
-html body .reception-module .rc-latest-bills--diagnostic .rc-bill-amount-cell,
+html body .reception-module .rc-latest-bills--diagnostic .rc-bill-amount-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 3px;
+  text-align: right;
+  white-space: nowrap;
+}
+
 html body .reception-module .rc-latest-bills--diagnostic .rc-bill-amount-text {
   white-space: nowrap;
 }
@@ -9009,6 +9085,68 @@ html body .reception-module .rc-latest-bills--diagnostic .rc-latest-bill-actions
 }
 
 html body .reception-module .rc-latest-bills--diagnostic .rc-latest-bill-actions > .actions-group {
+  flex: 0 0 auto !important;
+  width: auto !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  gap: 6px !important;
+}
+
+/* Keep pharmacy invoice payment controls aligned and readable inside Reception Billing. */
+html body .reception-module .rc-latest-bills--pharmacy .rc-latest-bills-list {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+html body .reception-module .rc-latest-bills--pharmacy .rc-latest-bills-table-head,
+html body .reception-module .rc-latest-bills--pharmacy .rc-latest-bill-row {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 1240px;
+  grid-template-columns: 76px minmax(268px, 1fr) 142px 140px 500px !important;
+  gap: 10px !important;
+}
+
+html body .reception-module .rc-latest-bills--pharmacy .rc-bill-amount-cell {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-end !important;
+  justify-content: center !important;
+  gap: 3px !important;
+  text-align: right !important;
+  white-space: nowrap !important;
+}
+
+html body .reception-module .rc-latest-bills--pharmacy .rc-bill-amount-text {
+  white-space: nowrap !important;
+}
+
+html body .reception-module .rc-latest-bills--pharmacy .rc-latest-bill-actions {
+  min-width: 0 !important;
+  justify-content: flex-start !important;
+  gap: 6px !important;
+  padding: 0 !important;
+  white-space: nowrap !important;
+}
+
+html body .reception-module .rc-latest-bills--pharmacy .rc-latest-bill-actions > button {
+  display: inline-flex !important;
+  flex: 0 0 auto !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 5px !important;
+  width: auto !important;
+  min-width: 38px !important;
+  height: 38px !important;
+  padding: 0 9px !important;
+  white-space: nowrap !important;
+}
+
+html body .reception-module .rc-latest-bills--pharmacy .rc-latest-bill-actions > .actions-group {
   flex: 0 0 auto !important;
   width: auto !important;
   margin: 0 !important;
