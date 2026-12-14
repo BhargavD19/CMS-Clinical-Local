@@ -546,7 +546,15 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
     window.history.pushState({}, '', '/');
   });
 
-  test('Record payment opens Manual Payment screen instead of Pay invoice checkout and records partial Cash payment on OP invoice', async () => {
+  test('Record payment opens Manual Payment screen instead of Pay invoice checkout and completes split Cash + Cashfree flow on OP invoice', async () => {
+    jest.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'
+    );
+    jest.spyOn(window.navigator, 'platform', 'get').mockReturnValue('Win32');
+    if (!globalThis.crypto) globalThis.crypto = {};
+    if (!globalThis.crypto.randomUUID) {
+      globalThis.crypto.randomUUID = () => '33333333-3333-4333-8333-333333333333';
+    }
     window.history.pushState({}, '', '/reception/billing');
     let opBillState = {
       billId: 4017,
@@ -569,6 +577,7 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
       createdAt: new Date().toISOString(),
     };
     let patchBody = null;
+    const payments = [];
 
     global.fetch = jest.fn(async (input, init = {}) => {
       const url = typeof input === 'string' ? input : input.url;
@@ -578,6 +587,9 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
       if (url.endsWith('/api/Patient')) return jsonResponse([]);
       if (url.includes('/api/Billing/op') && method === 'GET') return jsonResponse([opBillState]);
       if (url.includes('/api/Billing/lab') || url.includes('/api/Billing/pharmacy')) return jsonResponse([]);
+      if (url.includes('/api/Billing/4017/payments') && method === 'GET') {
+        return jsonResponse({ billId: 4017, payments });
+      }
       if (url.includes('/api/Billing/4017/payment') && method === 'PATCH') {
         patchBody = JSON.parse(init.body);
         opBillState = {
@@ -587,6 +599,16 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
           paymentMode: 'Cash',
           status: 'PartiallyPaid',
         };
+        payments.unshift({
+          id: 55,
+          billingId: 4017,
+          amount: 200,
+          paymentMethod: 'Cash',
+          referenceNumber: patchBody.referenceNumber,
+          status: 'Paid',
+          paidAt: '2026-12-14T06:36:47Z',
+          createdAt: '2026-12-14T06:36:47Z',
+        });
         return jsonResponse({
           message: 'Payment recorded successfully.',
           billId: 4017,
@@ -629,6 +651,40 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
           paymentLinks: [],
         });
       }
+      if (url.includes('/api/hospital-payments/qrs') && !url.includes('/reconcile') && method === 'POST') {
+        return jsonResponse({
+          localOrderId: 'qr-op-4017',
+          mode: 'Test',
+          amount: 300,
+          status: 'QrIssued',
+          action: 'custom',
+          data: { url: null, payload: { qrcode: 'iVBORw0KGgoAAAANSUhEUg==' } },
+        });
+      }
+      if (url.includes('/api/hospital-payments/qrs/orders/qr-op-4017/reconcile') && method === 'POST') {
+        opBillState = {
+          ...opBillState,
+          paidAmount: 500,
+          outstandingAmount: 0,
+          paymentMode: 'Mixed',
+          status: 'Paid',
+        };
+        payments.unshift({
+          id: 56,
+          billingId: 4017,
+          amount: 300,
+          paymentMethod: 'Cashfree',
+          referenceNumber: 'CF-TXN-300',
+          status: 'Paid',
+          paidAt: '2026-12-14T06:40:00Z',
+          createdAt: '2026-12-14T06:40:00Z',
+        });
+        return jsonResponse({
+          localOrderId: 'qr-op-4017',
+          status: 'Paid',
+          paymentConfirmed: true,
+        });
+      }
       if (url.includes('/api/hospital-payments/gateway-status')) {
         return jsonResponse({ enabled: true, mode: 'Test', paymentLinksEnabled: true });
       }
@@ -638,7 +694,7 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
       return jsonResponse([]);
     });
 
-    render(
+    const { container } = render(
       <MemoryRouter initialEntries={['/reception/billing']}>
         <ToastProvider>
           <ReceptionBilling />
@@ -673,7 +729,11 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /Record manual payment/i })).not.toBeInTheDocument();
     });
-    expect(await screen.findByText(/Due:\s*₹300\.00/i)).toBeInTheDocument();
+    const partialBadge = await screen.findByText('PARTIALLY PAID');
+    expect(partialBadge).toHaveClass('rc-status-badge-partial');
+    expect(container.querySelector('.rc-latest-bill-paid-stamp')).toBeNull();
+    expect(screen.getByText(/Paid:\s*₹200\.00/i)).toBeInTheDocument();
+    expect(screen.getByText(/Due:\s*₹300\.00/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Record manual payment/i })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Pay invoice/i }));
@@ -681,5 +741,85 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
     await waitFor(() => {
       expect(within(onlineDialog).getByLabelText('Amount to pay')).toHaveValue(300);
     });
+    fireEvent.click(within(onlineDialog).getByRole('button', { name: 'Generate UPI QR' }));
+    expect(await within(onlineDialog).findByAltText(/Cashfree UPI QR/i)).toBeInTheDocument();
+    fireEvent.click(within(onlineDialog).getByRole('button', { name: /Refresh payment status/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Invoice payment/i })).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText('PAID')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Record manual payment/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /View payment history/i }));
+    expect(await screen.findByText('Cash received at counter')).toBeInTheDocument();
+    expect(screen.getByText('CF-TXN-300')).toBeInTheDocument();
+    window.history.pushState({}, '', '/');
+  });
+
+  test('Diagnostic module supports split Cash + Cashfree flow with Partially Paid badge and stacked Paid/Due', async () => {
+    window.history.pushState({}, '', '/reception/billing?mode=diagnostic');
+    let labBill = {
+      billId: 5022,
+      billNumber: 'BILL-5022',
+      invoiceNumber: 'BILL-5022',
+      billingType: 'Lab',
+      appointmentId: 99,
+      patientId: 301,
+      patientName: 'Meera',
+      doctorId: 2,
+      doctorName: 'Dr. Iyer',
+      hospitalId: 1,
+      branchId: 1,
+      labCharge: 1000,
+      totalAmount: 1000,
+      paidAmount: 0,
+      outstandingAmount: 1000,
+      paymentMode: 'Cashfree',
+      status: 'Pending',
+      createdAt: new Date().toISOString(),
+      labTests: [{ testName: 'CBC', price: 1000, taxableAmount: 847.46, cgstAmount: 76.27, sgstAmount: 76.27, lineTotal: 1000 }],
+    };
+
+    global.fetch = jest.fn(async (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = (init.method || 'GET').toUpperCase();
+      if (url.includes('/api/Billing/appointments')) return jsonResponse([]);
+      if (url.endsWith('/api/Patient')) return jsonResponse([]);
+      if (url.includes('/api/Billing/lab') && method === 'GET') return jsonResponse([labBill]);
+      if (url.includes('/api/Billing/op') || url.includes('/api/Billing/pharmacy')) return jsonResponse([]);
+      if (url.includes('/api/Billing/5022/payment') && method === 'PATCH') {
+        const body = JSON.parse(init.body);
+        labBill = { ...labBill, paidAmount: body.amount, outstandingAmount: 1000 - body.amount, status: 'PartiallyPaid', paymentMode: body.paymentMode };
+        return jsonResponse({ ...labBill, billId: 5022, amount: body.amount });
+      }
+      if (url.includes('/api/Billing/5022') && method === 'GET') return jsonResponse({ id: 5022, ...labBill });
+      if (url.includes('/api/hospital-payments/bills/5022/orders')) {
+        return jsonResponse({ billingId: 5022, outstandingAmount: labBill.outstandingAmount, reservedAmount: 0, availableAmount: labBill.outstandingAmount, orders: [], paymentLinks: [] });
+      }
+      if (url.includes('/api/hospital-payments/gateway-status')) return jsonResponse({ enabled: true, mode: 'Test', paymentLinksEnabled: true });
+      if (url.includes('/api/InvoiceSettings') || url.includes('/api/Billing/payment-instructions')) return jsonResponse({});
+      return jsonResponse([]);
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/reception/billing?mode=diagnostic']}>
+        <ToastProvider>
+          <ReceptionBilling />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /Record manual payment/i }));
+    const manualDialog = await screen.findByRole('dialog', { name: /Record manual payment/i });
+    const amountInput = within(manualDialog).getByLabelText('Amount received');
+    await waitFor(() => expect(amountInput).toHaveValue(1000));
+    fireEvent.change(amountInput, { target: { value: '400' } });
+    fireEvent.click(within(manualDialog).getByRole('button', { name: 'Record payment' }));
+
+    expect(await screen.findByText('PARTIALLY PAID')).toBeInTheDocument();
+    expect(screen.getByText(/Paid:\s*₹400\.00/i)).toBeInTheDocument();
+    expect(screen.getByText(/Due:\s*₹600\.00/i)).toBeInTheDocument();
+    window.history.pushState({}, '', '/');
   });
 });

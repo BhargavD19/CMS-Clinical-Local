@@ -260,4 +260,108 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
       expect(within(dialog).getByText(/Pay Full \(₹100\.00\)/i)).toBeInTheDocument();
     });
   });
+
+  test('supports split Cash partial payment followed by Cashfree balance payment and history verification in Pharmacy Billing', async () => {
+    let billState = {
+      id: 410,
+      billingId: 410,
+      invoiceNumber: 'BILL-410',
+      appointmentId: 45,
+      patientId: 22,
+      patientName: 'Radha',
+      billingType: 'Pharmacy',
+      totalAmount: 600,
+      paidAmount: 0,
+      outstandingAmount: 600,
+      status: 'Pending',
+      paymentMode: 'Cashfree',
+      createdAt: '2026-12-14T06:00:00Z',
+    };
+    const payments = [];
+
+    global.fetch = jest.fn(async (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = (init.method || 'GET').toUpperCase();
+
+      if (url.includes('/api/hospital-payments/gateway-status')) {
+        return jsonResponse({ enabled: true, mode: 'Test', paymentLinksEnabled: true });
+      }
+      if (url.includes('/api/Billing/pharmacy') && method === 'GET') {
+        return jsonResponse([billState]);
+      }
+      if (url.includes('/api/Billing/appointments') && !url.includes('/dispensed-medicines')) {
+        return jsonResponse([]);
+      }
+      if (url.includes('/api/pharmacy/medicines')) {
+        return jsonResponse([]);
+      }
+      if (url.includes('/api/Billing/appointments/45/dispensed-medicines')) {
+        return jsonResponse({
+          appointmentId: 45,
+          dispensedMedicines: [{ prescriptionItemId: 601, medicineName: 'Cefixime 200mg', dispensedQuantity: 6, unitPrice: 100, lineTotal: 600 }],
+        });
+      }
+      if (url.includes('/api/Billing/410/payments') && method === 'GET') {
+        return jsonResponse({ billId: 410, payments });
+      }
+      if (url.includes('/api/Billing/410/payment') && method === 'PATCH') {
+        const body = JSON.parse(init.body);
+        billState = { ...billState, paidAmount: 200, outstandingAmount: 400, status: 'PartiallyPaid', paymentMode: 'Cash' };
+        payments.unshift({ id: 701, billingId: 410, amount: 200, paymentMethod: 'Cash', referenceNumber: body.referenceNumber, status: 'Paid', createdAt: '2026-12-14T06:10:00Z' });
+        return jsonResponse({ billId: 410, amount: 200, totalAmount: 600, paidAmount: 200, outstandingAmount: 400, status: 'PartiallyPaid', paymentMode: 'Cash', referenceNumber: body.referenceNumber });
+      }
+      if (url.includes('/api/Billing/410') && method === 'GET') {
+        return jsonResponse(billState);
+      }
+      if (url.includes('/api/hospital-payments/bills/410/orders')) {
+        return jsonResponse({ billingId: 410, outstandingAmount: billState.outstandingAmount, reservedAmount: 0, availableAmount: billState.outstandingAmount, orders: [], paymentLinks: [] });
+      }
+      if (url.includes('/api/hospital-payments/qrs') && !url.includes('/reconcile') && method === 'POST') {
+        return jsonResponse({ localOrderId: 'qr-rx-410', mode: 'Test', amount: 400, status: 'QrIssued', action: 'custom', data: { url: null, payload: { qrcode: 'iVBORw0KGgoAAAANSUhEUg==' } } });
+      }
+      if (url.includes('/api/hospital-payments/qrs/orders/qr-rx-410/reconcile') && method === 'POST') {
+        billState = { ...billState, paidAmount: 600, outstandingAmount: 0, status: 'Paid', paymentMode: 'Mixed' };
+        payments.unshift({ id: 702, billingId: 410, amount: 400, paymentMethod: 'Cashfree', referenceNumber: 'CF-RX-400', status: 'Paid', createdAt: '2026-12-14T06:12:00Z' });
+        return jsonResponse({ localOrderId: 'qr-rx-410', status: 'Paid', paymentConfirmed: true });
+      }
+      if (url.includes('/api/InvoiceSettings') || url.includes('/api/Billing/payment-instructions')) {
+        return jsonResponse({}, 403);
+      }
+      return jsonResponse([]);
+    });
+
+    render(
+      <ToastProvider>
+        <PharmacyBilling />
+      </ToastProvider>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: /Record payment/i }));
+    const manualDialog = await screen.findByRole('dialog', { name: /Record manual payment/i });
+    const amountInput = within(manualDialog).getByLabelText('Amount received');
+    await waitFor(() => expect(amountInput).toHaveValue(600));
+    fireEvent.change(amountInput, { target: { value: '200' } });
+    fireEvent.change(within(manualDialog).getByLabelText('Payment notes (optional)'), { target: { value: 'Counter cash 200' } });
+    fireEvent.click(within(manualDialog).getByRole('button', { name: 'Record payment' }));
+
+    const partialBadges = await screen.findAllByText('Partially Paid');
+    expect(partialBadges.length).toBeGreaterThanOrEqual(1);
+    partialBadges.forEach((badge) => expect(badge).toHaveClass('is-partial'));
+    expect(screen.getByText(/Paid:\s*₹200\.00/i)).toBeInTheDocument();
+    expect(screen.getByText(/Due:\s*₹400\.00/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Pay Balance \(Cashfree\)/i }));
+    const checkoutDialog = await screen.findByRole('dialog', { name: /Invoice payment/i });
+    await waitFor(() => expect(within(checkoutDialog).getByLabelText('Amount to pay')).toHaveValue(400));
+    fireEvent.click(within(checkoutDialog).getByRole('button', { name: 'Generate UPI QR' }));
+    expect(await within(checkoutDialog).findByAltText(/Cashfree UPI QR/i)).toBeInTheDocument();
+    fireEvent.click(within(checkoutDialog).getByRole('button', { name: /Refresh payment status/i }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Invoice payment/i })).not.toBeInTheDocument());
+    expect(await screen.findByText(/payment completed via Cashfree/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Payment history/i }));
+    expect(await screen.findByText('Counter cash 200')).toBeInTheDocument();
+    expect(screen.getByText('CF-RX-400')).toBeInTheDocument();
+  });
 });

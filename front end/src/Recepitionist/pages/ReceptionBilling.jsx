@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import DatePickerField from "../../components/DatePickerField";
 import { Activity, ArrowLeft, CalendarDays, CheckCircle, CreditCard, Edit3, Eye, FileText, FlaskConical, History, Minus, Pill, Plus, Printer, Receipt, RefreshCw, ShieldCheck, Sparkles, Stethoscope, Thermometer, Trash2 } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { PaymentStatusBadge, PaidStamp, formatPaidDateTime } from "../../components/PaymentStatus";
+import { PaymentStatusBadge, PaidStamp, formatPaidDateTime, formatPaymentStatusLabel } from "../../components/PaymentStatus";
 import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
 import { ActionsGroup } from "../../components/ActionsGroup";
 import {
@@ -625,8 +625,8 @@ const printServiceInvoice = ({
   const invoiceNo = providedInvoiceNo || createInvoiceNo(type === "pharmacy" ? "PH" : "DT");
   const invoiceDate = formatUtcDateTimeIST(createdAt || new Date());
   const printDate = formatUtcDateTimeIST(new Date());
-  const invoicePaymentStatus = String(paymentStatus || "Draft").trim();
-  const isInvoicePaid = invoicePaymentStatus.toLowerCase() === "paid";
+  const invoicePaymentStatus = formatPaymentStatusLabel(paymentStatus || "Draft");
+  const isInvoicePaid = invoicePaymentStatus === "PAID";
   const title = type === "pharmacy" ? "Pharmacy GST Invoice" : "Diagnostic Test GST Invoice";
   const itemHeader = type === "pharmacy" ? "Product / Medicine" : "Diagnostic Test";
   const branding = getClinicInvoiceBranding({ clinicId, clinicName });
@@ -2384,6 +2384,55 @@ function ReceptionBilling() {
     const normalizedStatus = String(rawStatus || "Pending").trim();
     const isPaid = normalizedStatus.toLowerCase() === "paid";
     const paidDate = firstValue(payment.paidDate, payment.PaidDate, payment.completedAt, billData.paidDate, billData.PaidDate, isPaid ? new Date().toISOString() : "");
+    const resolvedTotalAmount = firstValue(
+      billData.totalAmount,
+      billData.TotalAmount,
+      billData.grandTotal,
+      billData.GrandTotal,
+      billData.netAmount,
+      billData.NetAmount,
+      bill.totalAmount,
+      bill.TotalAmount,
+      bill.grandTotal,
+      bill.GrandTotal,
+      bill.netAmount,
+      bill.NetAmount,
+      bill.amount,
+      bill.Amount,
+      billData.amount,
+      billData.Amount
+    );
+    const rawPaidAmount = firstValue(
+      billData.paidAmount,
+      billData.PaidAmount,
+      billData.totalPaid,
+      billData.TotalPaid,
+      billData.amountPaid,
+      billData.AmountPaid
+    );
+    const rawOutstandingAmount = firstValue(
+      billData.outstandingAmount,
+      billData.OutstandingAmount,
+      billData.balanceDue,
+      billData.BalanceDue,
+      billData.balanceAmount,
+      billData.BalanceAmount,
+      billData.dueAmount,
+      billData.DueAmount
+    );
+    const numericTotal = resolvedTotalAmount !== undefined ? Number(resolvedTotalAmount) : undefined;
+    const numericPaid =
+      rawPaidAmount !== undefined
+        ? Math.max(0, Number(rawPaidAmount))
+        : isPaid && numericTotal !== undefined
+          ? numericTotal
+          : undefined;
+    const numericOutstanding =
+      rawOutstandingAmount !== undefined
+        ? Math.max(0, Number(rawOutstandingAmount))
+        : numericTotal !== undefined && numericPaid !== undefined
+          ? Math.max(0, numericTotal - numericPaid)
+          : undefined;
     const resolvedType = getServiceBillType(billData) !== "consultation" ? getServiceBillType(billData) : getServiceBillType(bill);
     const serviceLineItemAliases = resolvedType === "consultation"
       ? {}
@@ -2398,6 +2447,9 @@ function ReceptionBilling() {
       ...bill,
       ...billData,
       ...serviceLineItemAliases,
+      ...(numericTotal !== undefined ? { totalAmount: numericTotal, TotalAmount: numericTotal, amount: numericTotal, Amount: numericTotal } : {}),
+      ...(numericPaid !== undefined ? { paidAmount: numericPaid, PaidAmount: numericPaid } : {}),
+      ...(numericOutstanding !== undefined ? { outstandingAmount: numericOutstanding, OutstandingAmount: numericOutstanding } : {}),
       __sourcePath: bill.__sourcePath || billData.__sourcePath || (
         resolvedType === "pharmacy"
           ? "Billing/pharmacy"
@@ -2542,8 +2594,11 @@ function ReceptionBilling() {
         setInvoice(nextBill);
         storeLatestInvoice(nextBill);
       }
-      showMessage(`Payment status: ${nextBill.paymentStatus || nextBill.status || "Pending"}`, "success", { autoHide: true });
-      toast.success(`Payment status: ${nextBill.paymentStatus || nextBill.status || "Pending"}`);
+      const statusText = formatPaymentStatusLabel(nextBill.paymentStatus || nextBill.status || "Pending") === "PARTIALLY PAID"
+        ? "Partially Paid"
+        : (nextBill.paymentStatus || nextBill.status || "Pending");
+      showMessage(`Payment status: ${statusText}`, "success", { autoHide: true });
+      toast.success(`Payment status: ${statusText}`);
       return nextBill;
     } catch (error) {
       showMessage(error.message || "Unable to check payment status.", "error");
@@ -3461,12 +3516,20 @@ function ReceptionBilling() {
       getAppointmentPatientGender(selectedAppointment);
     const doctorName = activeInvoice.doctorName || getAppointmentDoctorName(selectedAppointment);
     const status = getInvoiceStatus(activeInvoice);
-    const normalizedPrintStatus = String(status || "Pending").trim();
-    const isPrintPaid = normalizedPrintStatus.toLowerCase() === "paid";
+    const normalizedPrintStatus = formatPaymentStatusLabel(status || "Pending");
+    const isPrintPaid = normalizedPrintStatus === "PAID";
+    const isPrintPartial = normalizedPrintStatus === "PARTIALLY PAID";
+    const printStatusLabel = isPrintPaid ? "Paid" : isPrintPartial ? "Partially Paid" : String(status || "Pending").trim();
     const stampStyle = isPrintPaid
       ? "border: 3px double #10b981; color: #059669; background: rgba(16,185,129,0.08); font-size: 20px; letter-spacing: 2.5px;"
-      : "border: 3px double #f59e0b; color: #b45309; background: rgba(245,158,11,0.08); font-size: 18px; letter-spacing: 2px;";
-    const paymentLineText = isPrintPaid ? "Payment received via" : "Payment initiated via";
+      : isPrintPartial
+        ? "border: 3px double #2563eb; color: #1d4ed8; background: rgba(37,99,235,0.08); font-size: 18px; letter-spacing: 2px;"
+        : "border: 3px double #f59e0b; color: #b45309; background: rgba(245,158,11,0.08); font-size: 18px; letter-spacing: 2px;";
+    const paymentLineText = isPrintPaid
+      ? "Payment received via"
+      : isPrintPartial
+        ? "Partial payment received via"
+        : "Payment initiated via";
     const paymentMode = activeInvoice.paymentMode || form.paymentMode || "-";
     const appointmentId = activeInvoice.appointmentId || form.appointmentId || "-";
     const tokenNumber =
@@ -3846,7 +3909,7 @@ function ReceptionBilling() {
 
             <div class="payment">
               <span>${escapeHtml(paymentLineText)} <strong>${escapeHtml(paymentMode)}</strong></span>
-              <span>Status: <strong>${escapeHtml(status)}</strong></span>
+              <span>Status: <strong>${escapeHtml(printStatusLabel)}</strong></span>
             </div>
 
             <div style="display: inline-block; margin: 16px 0; break-inside: avoid; border-radius: 6px; padding: 4px 14px; font-weight: 900; transform: rotate(-6deg); text-transform: uppercase; z-index: 10; pointer-events: none; ${stampStyle}">${escapeHtml(normalizedPrintStatus)}</div>
@@ -4191,7 +4254,24 @@ function ReceptionBilling() {
                 const canManageBill = hasBackendBillingId(bill) && billType !== "pharmacy" && String(bill.paymentStatus || bill.PaymentStatus || bill.status || bill.Status || "").toLowerCase() !== "paid";
                 const paymentHistoryKey = String(getBillingPaymentBillId(bill) || "");
                 const rawStatus = String(bill.paymentStatus || bill.PaymentStatus || bill.status || bill.Status || "Paid").trim();
-                const isCleared = rawStatus.toLowerCase() === "paid";
+                const paidAmount = Math.max(
+                  0,
+                  readAmount(bill, ["paidAmount", "PaidAmount", "amountPaid", "AmountPaid", "totalPaid", "TotalPaid"], 0)
+                );
+                const outstandingAmount = Math.max(
+                  0,
+                  readAmount(
+                    bill,
+                    ["outstandingAmount", "OutstandingAmount", "balanceDue", "BalanceDue", "balanceAmount", "BalanceAmount", "dueAmount", "DueAmount"],
+                    Math.max(0, amount - paidAmount)
+                  )
+                );
+                const isPartiallyPaid =
+                  ["partial", "partiallypaid", "partially paid"].includes(rawStatus.toLowerCase()) ||
+                  (paidAmount > 0 && outstandingAmount > 0);
+                const effectiveStatus = isPartiallyPaid ? "PartiallyPaid" : rawStatus;
+                const isCleared = effectiveStatus.toLowerCase() === "paid";
+                const isTerminalStatus = ["paid", "cancelled", "canceled", "voided"].includes(effectiveStatus.toLowerCase());
                 return (
                   <article className={`rc-latest-bill-row rc-bill-type-${billType}`} key={`${invoiceNo}-${index}`}>
                     <div className={`rc-latest-bill-pdf rc-instrument-capsule-${billType}`}>
@@ -4226,19 +4306,20 @@ function ReceptionBilling() {
                           <ShieldCheck size={13} /> PAID
                         </span>
                       ) : (
-                        <PaymentStatusBadge status={rawStatus} />
+                        <PaymentStatusBadge status={effectiveStatus} />
                       )}
                     </div>
                     <div className="rc-bill-amount-cell">
                       <b className="rc-bill-amount-text">{formatCurrency(amount)}</b>
-                      {!isCleared && readAmount(bill, ["paidAmount", "PaidAmount"], 0) > 0 ? (
-                        <small style={{ display: "block" }}>
-                          Due: {formatCurrency(Math.max(0, readAmount(bill, ["outstandingAmount", "OutstandingAmount"], amount - readAmount(bill, ["paidAmount", "PaidAmount"], 0))))}
-                        </small>
+                      {!isCleared && paidAmount > 0 ? (
+                        <div className="rc-bill-amount-breakdown">
+                          <small className="rc-bill-paid-sub">Paid: {formatCurrency(paidAmount)}</small>
+                          <small className="rc-bill-due-sub">Due: {formatCurrency(outstandingAmount)}</small>
+                        </div>
                       ) : null}
                     </div>
                     <div className="rc-latest-bill-actions">
-                      {!["paid", "cancelled", "canceled", "voided"].includes(rawStatus.toLowerCase()) && canCreateBill && paymentHistoryKey && (
+                      {!isTerminalStatus && canCreateBill && paymentHistoryKey && (
                         <button
                           type="button"
                           className="rc-payment-refresh-btn"
@@ -4251,7 +4332,7 @@ function ReceptionBilling() {
                           {recordingPaymentId === paymentHistoryKey ? "Recording..." : "Record payment"}
                         </button>
                       )}
-                      {canCreateBill && getBillingPaymentBillId(bill) && !['paid','cancelled','canceled','voided'].includes(rawStatus.toLowerCase()) && <button type="button" className="rc-payment-history-btn" onClick={() => setPaymentCheckoutInvoice(bill)}><CreditCard size={14} />Pay invoice</button>}
+                      {canCreateBill && getBillingPaymentBillId(bill) && !isTerminalStatus && <button type="button" className="rc-payment-history-btn" onClick={() => setPaymentCheckoutInvoice(bill)}><CreditCard size={14} />Pay invoice</button>}
                       <button
                         type="button"
                         className="rc-payment-refresh-btn"

@@ -5497,7 +5497,12 @@ export function PatientBillsPage({ bills = [], patient = null, visits = [] }) {
                 const invoiceNo = invoiceNumber(bill);
                 const billKey = getInvoiceId(bill) || `${section.key}-${invoiceNo}-${index}`;
                 const status = paymentStatus(bill);
-                const statusLabel = status === 'paid' || status === 'completed' ? 'Paid' : formatTitleCase(status);
+                const compactStatus = status.replace(/[\s_-]+/g, '');
+                const statusLabel = compactStatus === 'paid' || compactStatus === 'completed'
+                  ? 'Paid'
+                  : compactStatus === 'partiallypaid' || compactStatus === 'partial'
+                    ? 'Partially Paid'
+                    : formatTitleCase(status);
                 const paid = isBillPaid(bill);
                 return (
                   <div className="pd-notification-item" key={billKey}>

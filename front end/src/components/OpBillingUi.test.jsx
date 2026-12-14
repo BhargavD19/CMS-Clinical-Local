@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { InvoicePaymentCheckout, ManualPaymentModal } from './OpBillingUi';
+import { PaymentStatusBadge } from './PaymentStatus';
 import * as api from '../utils/paymentApi';
 
 const mockDesktopNavigator = () => {
@@ -590,5 +591,28 @@ describe('OpBillingUi ManualPaymentModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Record payment' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/Transaction reference is required for UPI/i);
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  test('PaymentStatusBadge renders PARTIALLY PAID without falling back to PAID', () => {
+    const { rerender } = render(<PaymentStatusBadge status="PartiallyPaid" />);
+    let badge = screen.getByText('PARTIALLY PAID');
+    expect(badge).toHaveClass('rc-status-badge-partial');
+    expect(badge).not.toHaveClass('rc-status-badge-paid');
+
+    rerender(<PaymentStatusBadge status="Partially Paid" />);
+    badge = screen.getByText('PARTIALLY PAID');
+    expect(badge).toHaveClass('rc-status-badge-partial');
+
+    rerender(<PaymentStatusBadge status="Pending" />);
+    badge = screen.getByText('PENDING');
+    expect(badge).toHaveClass('rc-status-badge-pending');
+
+    rerender(<PaymentStatusBadge status="AwaitingVerification" />);
+    badge = screen.getByText('AWAITINGVERIFICATION');
+    expect(badge).not.toHaveClass('rc-status-badge-paid');
+    expect(badge).toHaveClass('rc-status-badge-pending');
+
+    rerender(<PaymentStatusBadge status="Paid" />);
+    expect(screen.getByText('PAID')).toHaveClass('rc-status-badge-paid');
   });
 });
