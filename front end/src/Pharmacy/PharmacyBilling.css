@@ -142,9 +142,26 @@
   border-top: 0;
 }
 .phb-bill-expansion .phb-saved-detail { margin: 0; }
-.phb-ledger-actions { display: flex; align-items: center; justify-content: center; gap: 6px; }
+.phb-ledger-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; max-width: 360px; margin-inline: auto; }
 .phb-ledger .phb-ledger-actions .phb-button { min-height: 32px !important; height: 32px !important; padding: 6px 9px !important; gap: 5px; border-radius: 7px; font-size: 11px !important; line-height: 18px; }
 .phb-ledger-actions .phb-button svg { width: 14px; height: 14px; }
+.phb-invoice-action-card { margin: 0 20px 18px; padding: 18px 20px; border: 1px solid #cfe3e1; border-radius: 14px; background: #ffffff; box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05); display: grid; gap: 14px; }
+.phb-invoice-action-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; }
+.phb-invoice-action-head strong { display: block; font-size: 15px; font-weight: 800; color: #0f172a; }
+.phb-invoice-action-amount { margin-top: 6px; font-size: 22px; font-weight: 800; color: var(--theme-primary-dark); font-variant-numeric: tabular-nums; }
+.phb-invoice-action-split { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 4px; font-size: 12px; font-weight: 700; }
+.phb-paid-text { color: #0f766e; }
+.phb-due-text { color: #b45309; }
+.phb-invoice-action-primary { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.phb-action-tile { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 14px 16px; border-radius: 12px; border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a; font: inherit; cursor: pointer; transition: transform .15s ease, box-shadow .15s ease; }
+.phb-action-tile:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 6px 16px rgba(15, 23, 42, 0.08); }
+.phb-action-tile span { font-size: 14px; font-weight: 800; }
+.phb-action-tile small { font-size: 11px; color: #64748b; }
+.phb-action-tile--online { border-color: #0d9488; background: linear-gradient(135deg, #0d9488, #0f766e); color: #ffffff; }
+.phb-action-tile--online small { color: rgba(255, 255, 255, 0.88); }
+.phb-invoice-action-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding-top: 10px; border-top: 1px solid #e2e8f0; }
+.phb-link-btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 2px; border: 0; background: transparent; color: #334155; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
+.phb-link-btn:hover:not(:disabled) { color: var(--theme-primary-dark); }
 .phb-ledger .phb-table th:nth-child(3),
 .phb-ledger .phb-table td:nth-child(3) { text-align: center; }
 .phb-ledger .phb-table th:nth-child(4),
