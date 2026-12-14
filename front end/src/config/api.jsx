@@ -1,4 +1,4 @@
-const DEFAULT_API_BASE_URL = "https://insert-plan-lined-planners.trycloudflare.com";
+const DEFAULT_API_BASE_URL = "https://lan-employer-headlines-munich.trycloudflare.com";
 const DEFAULT_API_ASSET_BASE_URL = DEFAULT_API_BASE_URL;
 export const CMS_GLOBAL_SETTINGS_KEY = "cms_global_settings";
 
