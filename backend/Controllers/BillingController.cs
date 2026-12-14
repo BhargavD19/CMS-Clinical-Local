@@ -148,9 +148,9 @@ public class BillingController : ControllerBase
         else
         {
             subTotal = grossSubTotal;
-            discountAmount = Math.Round(subTotal * discountPercent / 100m, 2);
+            discountAmount = Math.Round(subTotal * discountPercent / 100m, 2, MidpointRounding.AwayFromZero);
             taxableAmount = subTotal - discountAmount;
-            gstAmount = Math.Round(taxableAmount * gstPercentage / 100m, 2);
+            gstAmount = Math.Round(taxableAmount * gstPercentage / 100m, 2, MidpointRounding.AwayFromZero);
             totalAmount = taxableAmount + gstAmount;
         }
 
@@ -308,6 +308,232 @@ public class BillingController : ControllerBase
         return result;
     }
 
+    private string ResolvePharmacyTaxType(decimal gstAmount, string? explicitTaxType = null)
+    {
+        if (gstAmount <= 0m) return "None";
+        var explicitNormalized = NormalizeTaxType(explicitTaxType);
+        if (explicitNormalized is "CGST_SGST" or "IGST") return explicitNormalized;
+        var configured = NormalizeTaxType(_billingTaxConfiguration["BillingTax:Pharmacy:TaxType"]);
+        return configured is "CGST_SGST" or "IGST" ? configured : "CGST_SGST";
+    }
+
+    private sealed record PharmacyTaxableLine(decimal LineTotal, decimal GstPercentage);
+
+    private sealed record PharmacyLineTaxBreakdown(
+        decimal LineTotal,
+        decimal DiscountAmount,
+        decimal TaxableAmount,
+        decimal GstPercentage,
+        decimal GstAmount,
+        decimal CgstAmount,
+        decimal SgstAmount,
+        decimal IgstAmount,
+        decimal TotalWithTax);
+
+    private sealed record PharmacyTaxSummary(
+        decimal SubTotal,
+        decimal DiscountAmount,
+        decimal TaxableAmount,
+        decimal GstPercentage,
+        decimal GstAmount,
+        decimal TotalAmount,
+        decimal CgstPercentage,
+        decimal SgstPercentage,
+        decimal IgstPercentage,
+        decimal CgstAmount,
+        decimal SgstAmount,
+        decimal IgstAmount,
+        string TaxType);
+
+    private sealed record PharmacyTaxResult(
+        PharmacyTaxSummary Summary,
+        PharmacyLineTaxBreakdown[] Lines);
+
+    private static PharmacyTaxResult ComputePharmacyTax(
+        IReadOnlyList<PharmacyTaxableLine> lines,
+        decimal discountPercent,
+        string preferredTaxType,
+        bool isTaxInclusive)
+    {
+        if (lines.Count == 0)
+        {
+            return new PharmacyTaxResult(
+                new PharmacyTaxSummary(0m, 0m, 0m, 0m, 0m, 0m, 0m, 0m, 0m, 0m, 0m, 0m, "None"),
+                Array.Empty<PharmacyLineTaxBreakdown>());
+        }
+
+        var lineTotals = new decimal[lines.Count];
+        var adjustmentIndex = 0;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            lineTotals[i] = Math.Round(lines[i].LineTotal, 2, MidpointRounding.AwayFromZero);
+            if (lineTotals[i] >= lineTotals[adjustmentIndex])
+                adjustmentIndex = i;
+        }
+
+        var grossSubTotal = lineTotals.Sum();
+        var discountAmount = discountPercent > 0m
+            ? Math.Round(grossSubTotal * discountPercent / 100m, 2, MidpointRounding.AwayFromZero)
+            : 0m;
+
+        var lineDiscounts = new decimal[lines.Count];
+        if (discountAmount > 0m)
+        {
+            decimal runningDiscount = 0m;
+            for (var i = 0; i < lines.Count; i++)
+            {
+                if (i == adjustmentIndex) continue;
+                lineDiscounts[i] = Math.Round(lineTotals[i] * discountPercent / 100m, 2, MidpointRounding.AwayFromZero);
+                runningDiscount += lineDiscounts[i];
+            }
+            lineDiscounts[adjustmentIndex] = Math.Clamp(discountAmount - runningDiscount, 0m, lineTotals[adjustmentIndex]);
+        }
+
+        var lineRates = new decimal[lines.Count];
+        var lineTaxables = new decimal[lines.Count];
+        var lineGsts = new decimal[lines.Count];
+        var linePreTaxGross = new decimal[lines.Count];
+
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var rate = Math.Clamp(lines[i].GstPercentage, 0m, 100m);
+            lineRates[i] = rate;
+            if (isTaxInclusive)
+            {
+                var discountedLine = Math.Max(0m, lineTotals[i] - lineDiscounts[i]);
+                lineTaxables[i] = rate > 0m
+                    ? Math.Round(discountedLine / (1m + rate / 100m), 2, MidpointRounding.AwayFromZero)
+                    : discountedLine;
+                lineGsts[i] = discountedLine - lineTaxables[i];
+                linePreTaxGross[i] = discountPercent == 0m
+                    ? lineTaxables[i]
+                    : (rate > 0m ? Math.Round(lineTotals[i] / (1m + rate / 100m), 2, MidpointRounding.AwayFromZero) : lineTotals[i]);
+            }
+            else
+            {
+                lineTaxables[i] = Math.Max(0m, lineTotals[i] - lineDiscounts[i]);
+                lineGsts[i] = rate > 0m
+                    ? Math.Round(lineTaxables[i] * rate / 100m, 2, MidpointRounding.AwayFromZero)
+                    : 0m;
+                linePreTaxGross[i] = lineTotals[i];
+            }
+        }
+
+        var subTotal = isTaxInclusive ? linePreTaxGross.Sum() : grossSubTotal;
+        var taxableAmount = isTaxInclusive ? lineTaxables.Sum() : Math.Max(0m, grossSubTotal - discountAmount);
+        var gstAmount = lineGsts.Sum();
+        var totalAmount = isTaxInclusive ? Math.Max(0m, grossSubTotal - discountAmount) : taxableAmount + gstAmount;
+
+        decimal effectiveGstPct = 0m;
+        decimal cgstPct = 0m;
+        decimal sgstPct = 0m;
+        decimal igstPct = 0m;
+        decimal cgstAmount = 0m;
+        decimal sgstAmount = 0m;
+        decimal igstAmount = 0m;
+        string resolvedTaxType;
+
+        var lineCgsts = new decimal[lines.Count];
+        var lineSgsts = new decimal[lines.Count];
+        var lineIgsts = new decimal[lines.Count];
+
+        if (gstAmount <= 0m)
+        {
+            resolvedTaxType = "None";
+        }
+        else
+        {
+            var distinctRates = lines
+                .Where(x => x.LineTotal > 0m)
+                .Select(x => Math.Clamp(x.GstPercentage, 0m, 100m))
+                .Distinct()
+                .ToList();
+            effectiveGstPct = distinctRates.Count == 1
+                ? distinctRates[0]
+                : (taxableAmount > 0m
+                    ? Math.Max(0.01m, Math.Round(gstAmount * 100m / taxableAmount, 2, MidpointRounding.AwayFromZero))
+                    : 0m);
+
+            if (preferredTaxType == "IGST")
+            {
+                resolvedTaxType = "IGST";
+                igstPct = effectiveGstPct;
+                igstAmount = gstAmount;
+                Array.Copy(lineGsts, lineIgsts, lines.Count);
+            }
+            else if (preferredTaxType == "CGST_SGST")
+            {
+                resolvedTaxType = "CGST_SGST";
+                cgstPct = Math.Round(effectiveGstPct / 2m, 2, MidpointRounding.AwayFromZero);
+                sgstPct = effectiveGstPct - cgstPct;
+                cgstAmount = Math.Round(gstAmount / 2m, 2, MidpointRounding.AwayFromZero);
+                sgstAmount = gstAmount - cgstAmount;
+
+                var gstAdjustmentIndex = 0;
+                for (var i = 1; i < lines.Count; i++)
+                {
+                    if (lineGsts[i] >= lineGsts[gstAdjustmentIndex])
+                        gstAdjustmentIndex = i;
+                }
+
+                decimal runningCgst = 0m;
+                decimal runningSgst = 0m;
+                for (var i = 0; i < lines.Count; i++)
+                {
+                    if (i == gstAdjustmentIndex) continue;
+                    lineCgsts[i] = Math.Round(lineGsts[i] / 2m, 2, MidpointRounding.AwayFromZero);
+                    lineSgsts[i] = lineGsts[i] - lineCgsts[i];
+                    runningCgst += lineCgsts[i];
+                    runningSgst += lineSgsts[i];
+                }
+                lineCgsts[gstAdjustmentIndex] = cgstAmount - runningCgst;
+                lineSgsts[gstAdjustmentIndex] = sgstAmount - runningSgst;
+            }
+            else
+            {
+                resolvedTaxType = "Unspecified";
+            }
+        }
+
+        var lineResults = new PharmacyLineTaxBreakdown[lines.Count];
+        for (var i = 0; i < lines.Count; i++)
+        {
+            lineResults[i] = new PharmacyLineTaxBreakdown(
+                lineTotals[i],
+                lineDiscounts[i],
+                lineTaxables[i],
+                lineRates[i],
+                lineGsts[i],
+                lineCgsts[i],
+                lineSgsts[i],
+                lineIgsts[i],
+                lineTaxables[i] + lineGsts[i]);
+        }
+
+        return new PharmacyTaxResult(
+            new PharmacyTaxSummary(
+                subTotal, discountAmount, taxableAmount, effectiveGstPct, gstAmount, totalAmount,
+                cgstPct, sgstPct, igstPct, cgstAmount, sgstAmount, igstAmount, resolvedTaxType),
+            lineResults);
+    }
+
+    private static void ApplyPharmacyTaxBreakdown(Billing bill, PharmacyTaxSummary summary)
+    {
+        bill.SubTotal = summary.SubTotal;
+        bill.DiscountAmount = summary.DiscountAmount;
+        bill.TaxableAmount = summary.TaxableAmount;
+        bill.GstPercentage = summary.GstPercentage;
+        bill.GstAmount = summary.GstAmount;
+        bill.TotalAmount = summary.TotalAmount;
+        bill.CgstPercentage = summary.CgstPercentage;
+        bill.SgstPercentage = summary.SgstPercentage;
+        bill.IgstPercentage = summary.IgstPercentage;
+        bill.CgstAmount = summary.CgstAmount;
+        bill.SgstAmount = summary.SgstAmount;
+        bill.IgstAmount = summary.IgstAmount;
+        bill.TaxType = summary.TaxType;
+    }
+
     private static string? NormalizeTaxType(string? taxType)
     {
         if (string.IsNullOrWhiteSpace(taxType)) return "Unspecified";
@@ -390,6 +616,10 @@ public class BillingController : ControllerBase
                 on dispense.Id equals item.PharmacyDispenseId
             join prescribed in _context.PrescriptionItems.AsNoTracking()
                 on item.PrescriptionItemId equals prescribed.Id
+            join batch in _context.PharmacyStockBatches.AsNoTracking()
+                on new { Id = item.StockBatchId, HospitalId = hospitalId }
+                equals new { batch.Id, batch.HospitalId } into batchGroup
+            from batch in batchGroup.DefaultIfEmpty()
             where prescription.AppointmentId == appointmentId
                 && prescription.HospitalId == hospitalId
                 && prescription.Appointment != null
@@ -401,19 +631,24 @@ public class BillingController : ControllerBase
             orderby dispense.DispensedAt, item.Id
             select new PharmacyBillingLine
             {
+                DispenseId = dispense.Id,
+                DispenseItemId = item.Id,
                 PrescriptionId = prescription.Id,
                 PrescriptionItemId = prescribed.Id,
                 MedicineName = prescribed.MedicineName,
                 PrescribedQuantity = prescribed.PrescribedQuantity,
                 StockBatchId = item.StockBatchId,
                 Quantity = item.Quantity,
-                UnitPrice = item.UnitPrice
+                UnitPrice = item.UnitPrice,
+                GstPercentage = batch != null && batch.GST.HasValue ? batch.GST.Value : 0m
             }
         ).ToListAsync();
     }
 
     private sealed class PharmacyBillingLine
     {
+        public int DispenseId { get; set; }
+        public int DispenseItemId { get; set; }
         public int PrescriptionId { get; set; }
         public int PrescriptionItemId { get; set; }
         public string? MedicineName { get; set; } = string.Empty;
@@ -421,6 +656,7 @@ public class BillingController : ControllerBase
         public int StockBatchId { get; set; }
         public int Quantity { get; set; }
         public decimal UnitPrice { get; set; }
+        public decimal GstPercentage { get; set; }
         public decimal LineTotal => Quantity * UnitPrice;
     }
 
@@ -823,6 +1059,10 @@ public class BillingController : ControllerBase
                 on dispense.Id equals item.PharmacyDispenseId
             join prescribed in _context.PrescriptionItems.AsNoTracking()
                 on item.PrescriptionItemId equals prescribed.Id
+            join batch in _context.PharmacyStockBatches.AsNoTracking()
+                on new { Id = item.StockBatchId, HospitalId = HospitalId }
+                equals new { batch.Id, batch.HospitalId } into batchGroup
+            from batch in batchGroup.DefaultIfEmpty()
             where prescription.AppointmentId == appointmentId
                 && prescription.HospitalId == HospitalId
                 && dispense.HospitalId == HospitalId
@@ -842,12 +1082,42 @@ public class BillingController : ControllerBase
                 stockBatchId = item.StockBatchId,
                 quantity = item.Quantity,
                 unitPrice = item.UnitPrice,
+                gstPercentage = batch != null && batch.GST.HasValue ? batch.GST.Value : 0m,
                 lineTotal = item.Quantity * item.UnitPrice
             }
         ).ToListAsync();
 
         if (lines.Count == 0)
             return NotFound(new { message = "No dispensed medicines found for this appointment." });
+
+        var isTaxInclusive = IsConfiguredTaxInclusive("Pharmacy");
+        var preferredTaxType = ResolvePharmacyTaxType(1m);
+        var taxResult = ComputePharmacyTax(
+            lines.Select(x => new PharmacyTaxableLine(x.lineTotal, x.gstPercentage)).ToList(),
+            0m,
+            preferredTaxType,
+            isTaxInclusive);
+
+        var projectedMedicines = lines.Select((x, i) => new
+        {
+            x.dispenseId,
+            x.dispenseItemId,
+            x.prescriptionId,
+            x.prescriptionItemId,
+            x.medicineName,
+            x.prescribedQuantity,
+            x.stockBatchId,
+            x.quantity,
+            x.unitPrice,
+            x.lineTotal,
+            taxableAmount = taxResult.Lines[i].TaxableAmount,
+            gstPercentage = taxResult.Lines[i].GstPercentage,
+            gstAmount = taxResult.Lines[i].GstAmount,
+            cgstAmount = taxResult.Lines[i].CgstAmount,
+            sgstAmount = taxResult.Lines[i].SgstAmount,
+            igstAmount = taxResult.Lines[i].IgstAmount,
+            lineTotalWithTax = taxResult.Lines[i].TotalWithTax
+        }).ToList();
 
         return Ok(new
         {
@@ -857,6 +1127,19 @@ public class BillingController : ControllerBase
             quantitySource = "Saved pharmacy dispensing records",
             totalQuantity = lines.Sum(x => x.quantity),
             medicineCharge = lines.Sum(x => x.lineTotal),
+            subTotal = taxResult.Summary.SubTotal,
+            taxableAmount = taxResult.Summary.TaxableAmount,
+            gstPercentage = taxResult.Summary.GstPercentage,
+            gstAmount = taxResult.Summary.GstAmount,
+            cgstPercentage = taxResult.Summary.CgstPercentage,
+            cgstAmount = taxResult.Summary.CgstAmount,
+            sgstPercentage = taxResult.Summary.SgstPercentage,
+            sgstAmount = taxResult.Summary.SgstAmount,
+            igstPercentage = taxResult.Summary.IgstPercentage,
+            igstAmount = taxResult.Summary.IgstAmount,
+            taxType = taxResult.Summary.TaxType,
+            taxInclusive = isTaxInclusive,
+            totalAmount = taxResult.Summary.TotalAmount,
             quantitySummary = lines.GroupBy(x => new { x.prescriptionItemId, x.medicineName, x.prescribedQuantity })
                 .Select(g => new
                 {
@@ -869,7 +1152,7 @@ public class BillingController : ControllerBase
                     remainingUndispensedQuantity = Math.Max(0, g.Key.prescribedQuantity - g.Sum(x => x.quantity)),
                     lineTotal = g.Sum(x => x.lineTotal)
                 }).ToList(),
-            medicines = lines
+            medicines = projectedMedicines
         });
     }
 
@@ -1046,7 +1329,7 @@ public class BillingController : ControllerBase
         // hospital and branch so another branch's medicines cannot be exposed.
         if (string.Equals(bill.BillingType, "Pharmacy", StringComparison.OrdinalIgnoreCase))
         {
-            var medicines = await (
+            var medicinesRaw = await (
                 from prescription in _context.Prescriptions.AsNoTracking()
                 join dispense in _context.PharmacyDispenses.AsNoTracking()
                     on prescription.Id equals dispense.PrescriptionId
@@ -1054,6 +1337,10 @@ public class BillingController : ControllerBase
                     on dispense.Id equals dispenseItem.PharmacyDispenseId
                 join prescriptionItem in _context.PrescriptionItems.AsNoTracking()
                     on dispenseItem.PrescriptionItemId equals prescriptionItem.Id
+                join batch in _context.PharmacyStockBatches.AsNoTracking()
+                    on new { Id = dispenseItem.StockBatchId, HospitalId = HospitalId }
+                    equals new { batch.Id, batch.HospitalId } into batchGroup
+                from batch in batchGroup.DefaultIfEmpty()
                 where prescription.AppointmentId == bill.AppointmentId
                     && prescription.HospitalId == HospitalId
                     && dispense.HospitalId == HospitalId
@@ -1067,20 +1354,83 @@ public class BillingController : ControllerBase
                     medicineName = prescriptionItem.MedicineName,
                     prescriptionItemId = prescriptionItem.Id,
                     prescribedQuantity = prescriptionItem.PrescribedQuantity,
+                    stockBatchId = dispenseItem.StockBatchId,
                     quantity = dispenseItem.Quantity,
                     unitPrice = dispenseItem.UnitPrice,
+                    gstPercentage = batch != null && batch.GST.HasValue ? batch.GST.Value : 0m,
                     totalAmount = dispenseItem.Quantity * dispenseItem.UnitPrice
                 }
             ).ToListAsync();
 
-            var otcMedicines = await GetOtcLinesAsync(
+            var otcMedicinesRaw = await GetOtcLinesAsync(
                 bill.AppointmentId, HospitalId, bill.BranchId!.Value, includeCommitted: false);
             var linkedIds = await _context.PharmacyOtcSales.AsNoTracking()
                 .Where(x => x.BillingId == bill.Id && x.HospitalId == HospitalId &&
                     x.BranchId == bill.BranchId && x.Status == "Billed")
                 .Select(x => x.Id).ToListAsync();
-            otcMedicines = otcMedicines.Where(x => linkedIds.Contains(x.OtcSaleId)).ToList();
-            var otcCharge = otcMedicines.Sum(x => x.LineTotal);
+            otcMedicinesRaw = otcMedicinesRaw.Where(x => linkedIds.Contains(x.OtcSaleId)).ToList();
+            var otcCharge = otcMedicinesRaw.Sum(x => x.LineTotal);
+
+            // Preserve zero-GST historical bills cleanly while projecting per-batch GST for billed tax snapshots.
+            var applySavedTax = bill.GstAmount > 0m || bill.GstPercentage > 0m;
+            var isTaxInclusive = applySavedTax &&
+                IsConfiguredTaxInclusive("Pharmacy") &&
+                Math.Abs((bill.TotalAmount + bill.discountAmount) - bill.MedicineCharge) <= 0.05m;
+            var preferredTaxType = ResolvePharmacyTaxType(bill.GstAmount, bill.TaxType);
+            var taxableLines = medicinesRaw
+                .Select(m => new PharmacyTaxableLine(m.totalAmount, applySavedTax ? m.gstPercentage : 0m))
+                .Concat(otcMedicinesRaw.Select(o => new PharmacyTaxableLine(o.LineTotal, applySavedTax ? o.GstPercentage : 0m)))
+                .ToList();
+            var taxProjection = ComputePharmacyTax(taxableLines, bill.discountPercentage, preferredTaxType, isTaxInclusive);
+            if (applySavedTax && Math.Abs(taxProjection.Summary.GstAmount - bill.GstAmount) > 0.02m)
+            {
+                var fallbackLines = medicinesRaw
+                    .Select(m => new PharmacyTaxableLine(m.totalAmount, bill.GstPercentage))
+                    .Concat(otcMedicinesRaw.Select(o => new PharmacyTaxableLine(o.LineTotal, bill.GstPercentage)))
+                    .ToList();
+                taxProjection = ComputePharmacyTax(fallbackLines, bill.discountPercentage, preferredTaxType, isTaxInclusive);
+            }
+
+            var medicines = medicinesRaw.Select((m, i) => new
+            {
+                m.medicineName,
+                m.prescriptionItemId,
+                m.prescribedQuantity,
+                m.stockBatchId,
+                m.quantity,
+                m.unitPrice,
+                m.totalAmount,
+                taxableAmount = taxProjection.Lines[i].TaxableAmount,
+                gstPercentage = taxProjection.Lines[i].GstPercentage,
+                gstAmount = taxProjection.Lines[i].GstAmount,
+                cgstAmount = taxProjection.Lines[i].CgstAmount,
+                sgstAmount = taxProjection.Lines[i].SgstAmount,
+                igstAmount = taxProjection.Lines[i].IgstAmount,
+                lineTotalWithTax = taxProjection.Lines[i].TotalWithTax
+            }).ToList();
+
+            var medicineOffset = medicinesRaw.Count;
+            var otcMedicines = otcMedicinesRaw.Select((o, idx) =>
+            {
+                var lineTax = taxProjection.Lines[medicineOffset + idx];
+                return new
+                {
+                    otcSaleId = o.OtcSaleId,
+                    medicineId = o.MedicineId,
+                    medicineName = o.MedicineName,
+                    stockBatchId = o.StockBatchId,
+                    quantity = o.Quantity,
+                    unitPrice = o.UnitPrice,
+                    lineTotal = o.LineTotal,
+                    taxableAmount = lineTax.TaxableAmount,
+                    gstPercentage = lineTax.GstPercentage,
+                    gstAmount = lineTax.GstAmount,
+                    cgstAmount = lineTax.CgstAmount,
+                    sgstAmount = lineTax.SgstAmount,
+                    igstAmount = lineTax.IgstAmount,
+                    lineTotalWithTax = lineTax.TotalWithTax
+                };
+            }).ToList();
 
             return Ok(new
             {
@@ -1121,6 +1471,7 @@ public class BillingController : ControllerBase
                 bill.SgstAmount,
                 bill.IgstPercentage,
                 bill.IgstAmount,
+                taxInclusive = isTaxInclusive,
                 bill.TotalAmount,
                 bill.PaidAmount,
                 bill.RefundedAmount,
@@ -1143,7 +1494,7 @@ public class BillingController : ControllerBase
                         additionalQuantity = Math.Max(0, g.Sum(m => m.quantity) - g.Key.prescribedQuantity),
                         remainingUndispensedQuantity = Math.Max(0, g.Key.prescribedQuantity - g.Sum(m => m.quantity))
                     }).ToList(),
-                totalOtcQuantity = otcMedicines.Sum(m => m.Quantity),
+                totalOtcQuantity = otcMedicines.Sum(m => m.quantity),
                 otcMedicineCharge = otcCharge,
                 otcMedicines,
                 medicines
@@ -1936,8 +2287,8 @@ public class BillingController : ControllerBase
 
         // Backend-owned tax settings; supplied dto.GstPercentage and query taxType
         // are not authoritative for new invoices.
-        var configuredRate = GetConfiguredGstRate(billingType);
-        var configuredTaxType = GetConfiguredTaxType(billingType, configuredRate);
+        var configuredRate = billingType == "Pharmacy" ? 0m : GetConfiguredGstRate(billingType);
+        var configuredTaxType = billingType == "Pharmacy" ? "None" : GetConfiguredTaxType(billingType, configuredRate);
         var isTaxInclusive = IsConfiguredTaxInclusive(billingType);
 
         var bill = new Billing
@@ -1995,7 +2346,21 @@ public class BillingController : ControllerBase
                 DateTime.UtcNow
         };
 
-        ApplyTaxBreakdown(bill, configuredTaxType, isTaxInclusive);
+        PharmacyTaxResult? pharmacyTaxResult = null;
+        if (billingType == "Pharmacy")
+        {
+            var preferredTaxType = ResolvePharmacyTaxType(1m);
+            var taxableLines = pharmacyLines
+                .Select(x => new PharmacyTaxableLine(x.LineTotal, x.GstPercentage))
+                .Concat(otcLines.Select(x => new PharmacyTaxableLine(x.LineTotal, x.GstPercentage)))
+                .ToList();
+            pharmacyTaxResult = ComputePharmacyTax(taxableLines, discountPercentage, preferredTaxType, isTaxInclusive);
+            ApplyPharmacyTaxBreakdown(bill, pharmacyTaxResult.Summary);
+        }
+        else
+        {
+            ApplyTaxBreakdown(bill, configuredTaxType, isTaxInclusive);
+        }
 
         // Save the invoice and attach OTC sales atomically, preventing partial billing.
         await using (var billingTx = await _context.Database.BeginTransactionAsync(
@@ -2017,35 +2382,39 @@ public class BillingController : ControllerBase
                 // unspecified order and can incorrectly produce a 409 even when the
                 // quantities and prices are identical.
                 var originalLines = pharmacyLines
-                    .GroupBy(x => new { x.PrescriptionItemId, x.StockBatchId, x.Quantity, x.UnitPrice })
+                    .GroupBy(x => new { x.PrescriptionItemId, x.StockBatchId, x.Quantity, x.UnitPrice, x.GstPercentage })
                     .Select(g => new
                     {
                         g.Key.PrescriptionItemId,
                         g.Key.StockBatchId,
                         g.Key.Quantity,
                         g.Key.UnitPrice,
+                        g.Key.GstPercentage,
                         Count = g.Count()
                     })
                     .OrderBy(x => x.PrescriptionItemId)
                     .ThenBy(x => x.StockBatchId)
                     .ThenBy(x => x.Quantity)
                     .ThenBy(x => x.UnitPrice)
+                    .ThenBy(x => x.GstPercentage)
                     .ToList();
 
                 var latestLines = currentDispensingLines
-                    .GroupBy(x => new { x.PrescriptionItemId, x.StockBatchId, x.Quantity, x.UnitPrice })
+                    .GroupBy(x => new { x.PrescriptionItemId, x.StockBatchId, x.Quantity, x.UnitPrice, x.GstPercentage })
                     .Select(g => new
                     {
                         g.Key.PrescriptionItemId,
                         g.Key.StockBatchId,
                         g.Key.Quantity,
                         g.Key.UnitPrice,
+                        g.Key.GstPercentage,
                         Count = g.Count()
                     })
                     .OrderBy(x => x.PrescriptionItemId)
                     .ThenBy(x => x.StockBatchId)
                     .ThenBy(x => x.Quantity)
                     .ThenBy(x => x.UnitPrice)
+                    .ThenBy(x => x.GstPercentage)
                     .ToList();
 
                 if (currentDispensingLines.Sum(x => x.LineTotal) != pharmacyLines.Sum(x => x.LineTotal) ||
@@ -2173,16 +2542,27 @@ public class BillingController : ControllerBase
             dispensingQuantitySummary = bill.BillingType == "Pharmacy"
                 ? GetDispensingQuantitySummary(pharmacyLines) : null,
             medicines = bill.BillingType == "Pharmacy"
-                ? pharmacyLines.Select(x => new
+                ? pharmacyLines.Select((x, i) =>
                 {
-                    x.PrescriptionId,
-                    x.PrescriptionItemId,
-                    x.MedicineName,
-                    x.PrescribedQuantity,
-                    x.StockBatchId,
-                    x.Quantity,
-                    x.UnitPrice,
-                    lineTotal = x.LineTotal
+                    var lt = pharmacyTaxResult!.Lines[i];
+                    return new
+                    {
+                        x.PrescriptionId,
+                        x.PrescriptionItemId,
+                        x.MedicineName,
+                        x.PrescribedQuantity,
+                        x.StockBatchId,
+                        x.Quantity,
+                        x.UnitPrice,
+                        lineTotal = x.LineTotal,
+                        taxableAmount = lt.TaxableAmount,
+                        gstPercentage = lt.GstPercentage,
+                        gstAmount = lt.GstAmount,
+                        cgstAmount = lt.CgstAmount,
+                        sgstAmount = lt.SgstAmount,
+                        igstAmount = lt.IgstAmount,
+                        lineTotalWithTax = lt.TotalWithTax
+                    };
                 }).ToArray()
                 : null,
 
@@ -2190,7 +2570,29 @@ public class BillingController : ControllerBase
                 ? otcLines.Sum(x => x.LineTotal) : (decimal?)null,
             totalOtcQuantity = bill.BillingType == "Pharmacy"
                 ? otcLines.Sum(x => x.Quantity) : (int?)null,
-            otcMedicines = bill.BillingType == "Pharmacy" ? otcLines : null,
+            otcMedicines = bill.BillingType == "Pharmacy"
+                ? otcLines.Select((o, idx) =>
+                {
+                    var lt = pharmacyTaxResult!.Lines[pharmacyLines.Count + idx];
+                    return new
+                    {
+                        otcSaleId = o.OtcSaleId,
+                        medicineId = o.MedicineId,
+                        medicineName = o.MedicineName,
+                        stockBatchId = o.StockBatchId,
+                        quantity = o.Quantity,
+                        unitPrice = o.UnitPrice,
+                        lineTotal = o.LineTotal,
+                        taxableAmount = lt.TaxableAmount,
+                        gstPercentage = lt.GstPercentage,
+                        gstAmount = lt.GstAmount,
+                        cgstAmount = lt.CgstAmount,
+                        sgstAmount = lt.SgstAmount,
+                        igstAmount = lt.IgstAmount,
+                        lineTotalWithTax = lt.TotalWithTax
+                    };
+                }).ToArray()
+                : null,
 
             subTotal =
                 bill.SubTotal,
@@ -2510,24 +2912,34 @@ public class BillingController : ControllerBase
             bill.LabCharge = 0;
         }
 
+        List<PharmacyBillingLine> updatedPharmacyLines = new();
+        List<OtcBillingLine> updatedOtcLines = new();
         if (type == "Pharmacy")
         {
             if (!bill.BranchId.HasValue)
                 return BadRequest(new { message = "Pharmacy bill has no branch." });
-            var savedLines = await GetPharmacyBillingLinesAsync(
+            updatedPharmacyLines = await GetPharmacyBillingLinesAsync(
                 bill.AppointmentId, HospitalId, bill.BranchId.Value);
-            var updateQuantityLimitError = ValidatePrescriptionDispensingLimits(savedLines);
+            var updateQuantityLimitError = ValidatePrescriptionDispensingLimits(updatedPharmacyLines);
             if (updateQuantityLimitError != null)
                 return BadRequest(updateQuantityLimitError);
-            var dispensed = savedLines.Count > 0
-                ? savedLines.Sum(x => x.LineTotal)
-                : (decimal?)null;
-            var linkedOtc = await _context.PharmacyOtcSales.AsNoTracking()
+            var dispensed = updatedPharmacyLines.Count > 0
+                ? updatedPharmacyLines.Sum(x => x.LineTotal)
+                : 0m;
+            var linkedOtcIds = await _context.PharmacyOtcSales.AsNoTracking()
                 .Where(x => x.BillingId == bill.Id && x.HospitalId == HospitalId &&
                     x.BranchId == bill.BranchId && x.Status == "Billed")
-                .SelectMany(x => x.Items)
-                .SumAsync(x => (decimal?)(x.Quantity * x.UnitPrice)) ?? 0m;
-            var calculatedTotal = (dispensed ?? 0m) + linkedOtc;
+                .Select(x => x.Id)
+                .ToListAsync();
+            if (linkedOtcIds.Count > 0)
+            {
+                updatedOtcLines = (await GetOtcLinesAsync(
+                    bill.AppointmentId, HospitalId, bill.BranchId.Value, includeCommitted: false))
+                    .Where(x => linkedOtcIds.Contains(x.OtcSaleId))
+                    .ToList();
+            }
+            var linkedOtc = updatedOtcLines.Sum(x => x.LineTotal);
+            var calculatedTotal = dispensed + linkedOtc;
             if (calculatedTotal <= 0)
                 return BadRequest(new { message = "No dispensed or billed OTC medicines were found for this appointment." });
             bill.MedicineCharge = calculatedTotal;
@@ -2564,13 +2976,23 @@ public class BillingController : ControllerBase
             bill.GstPercentage = dto.GstPercentage > 0m ? dto.GstPercentage : configuredRate;
             if (string.IsNullOrWhiteSpace(taxType))
                 effectiveTaxType = GetConfiguredTaxType(type, bill.GstPercentage);
+            ApplyTaxBreakdown(bill, effectiveTaxType, isTaxInclusive);
+        }
+        else if (type == "Pharmacy")
+        {
+            var pharmacyTaxType = ResolvePharmacyTaxType(1m, string.IsNullOrWhiteSpace(taxType) ? null : normalizedTaxType);
+            var pharmacyTaxableLines = updatedPharmacyLines
+                .Select(x => new PharmacyTaxableLine(x.LineTotal, x.GstPercentage))
+                .Concat(updatedOtcLines.Select(x => new PharmacyTaxableLine(x.LineTotal, x.GstPercentage)))
+                .ToList();
+            var pharmacyTaxResult = ComputePharmacyTax(pharmacyTaxableLines, dto.Discount, pharmacyTaxType, isTaxInclusive);
+            ApplyPharmacyTaxBreakdown(bill, pharmacyTaxResult.Summary);
         }
         else
         {
             bill.GstPercentage = dto.GstPercentage;
+            ApplyTaxBreakdown(bill, effectiveTaxType, isTaxInclusive);
         }
-
-        ApplyTaxBreakdown(bill, effectiveTaxType, isTaxInclusive);
 
         bill.PaymentMode =
             dto.PaymentMode ?? bill.PaymentMode;

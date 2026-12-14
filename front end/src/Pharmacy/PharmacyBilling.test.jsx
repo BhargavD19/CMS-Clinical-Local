@@ -447,6 +447,11 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
     expect(within(actionCard).getByRole('button', { name: /Print Bill/i })).toBeInTheDocument();
     expect(within(actionCard).getByRole('button', { name: /Payment history/i })).toBeInTheDocument();
 
+    const summaryAside = document.querySelector('.phb-summary');
+    expect(within(summaryAside).getByText('Saved bill total')).toBeInTheDocument();
+    expect(within(summaryAside).getAllByText('₹234.53').length).toBe(2);
+    expect(within(summaryAside).getByText('₹0.00')).toBeInTheDocument();
+
     fireEvent.click(within(actionCard).getByRole('button', { name: /Record payment/i }));
     const manualDialog = await screen.findByRole('dialog', { name: /Record manual payment/i });
     const amountInput = within(manualDialog).getByLabelText('Amount received');
@@ -460,7 +465,7 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
     expect(within(actionCard).getByRole('button', { name: /Pay Balance \(Cashfree\)/i })).toBeInTheDocument();
   });
 
-  test('opens ManualPaymentModal automatically when creating a Pharmacy bill with Cash even if catalogue GST differs from saved zero-GST total', async () => {
+  test('opens ManualPaymentModal automatically with dynamic GST included when creating a Pharmacy bill with Cash', async () => {
     let createdBill = null;
 
     global.fetch = jest.fn(async (input, init = {}) => {
@@ -477,7 +482,7 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
         return jsonResponse([{ appointmentId: 40, patientId: 25, patientName: 'Divya', doctorName: 'Dr. Rao', branchId: 1 }]);
       }
       if (url.includes('/api/pharmacy/medicines')) {
-        return jsonResponse([{ id: 88, name: 'Cetirizine 10mg', sellingPrice: 50, gstPercentage: 12, quantity: 30 }]);
+        return jsonResponse([{ id: 88, batchId: 301, name: 'Cetirizine 10mg', sellingPrice: 50, gst: 12, quantity: 30 }]);
       }
       if (url.includes('/api/Billing/appointments/40/prescription')) {
         return jsonResponse({
@@ -489,7 +494,10 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
       if (url.includes('/api/Billing/appointments/40/dispensed-medicines')) {
         return jsonResponse({
           appointmentId: 40,
-          dispensedMedicines: [{ prescriptionItemId: 505, medicineId: 88, medicineName: 'Cetirizine 10mg', dispensedQuantity: 4, unitPrice: 50, totalAmount: 200 }],
+          subTotal: 200,
+          gstAmount: 24,
+          totalAmount: 224,
+          dispensedMedicines: [{ prescriptionItemId: 505, medicineId: 88, stockBatchId: 301, medicineName: 'Cetirizine 10mg', dispensedQuantity: 4, unitPrice: 50, gstPercentage: 12, lineTotal: 200, gstAmount: 24, lineTotalWithTax: 224 }],
         });
       }
       if (url.includes('/api/pharmacy/prescriptions/95/dispense')) {
@@ -504,12 +512,17 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
           patientId: 25,
           patientName: 'Divya',
           billingType: 'Pharmacy',
-          totalAmount: 200,
+          subTotal: 200,
+          gstPercentage: 12,
+          gstAmount: 24,
+          cgstAmount: 12,
+          sgstAmount: 12,
+          totalAmount: 224,
           paidAmount: 0,
-          outstandingAmount: 200,
+          outstandingAmount: 224,
           status: 'Pending',
           paymentMode: 'Cash',
-          medicines: [{ prescriptionItemId: 505, medicineId: 88, medicineName: 'Cetirizine 10mg', dispensedQuantity: 4, unitPrice: 50, totalAmount: 200 }],
+          medicines: [{ prescriptionItemId: 505, medicineId: 88, stockBatchId: 301, medicineName: 'Cetirizine 10mg', dispensedQuantity: 4, unitPrice: 50, gstPercentage: 12, gstAmount: 24, totalAmount: 200, lineTotalWithTax: 224 }],
         };
         return jsonResponse(createdBill);
       }
@@ -517,7 +530,7 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
         return jsonResponse(createdBill);
       }
       if (url.includes('/api/hospital-payments/bills/411/orders')) {
-        return jsonResponse({ billingId: 411, outstandingAmount: 200, reservedAmount: 0, availableAmount: 200, orders: [], paymentLinks: [] });
+        return jsonResponse({ billingId: 411, outstandingAmount: 224, reservedAmount: 0, availableAmount: 224, orders: [], paymentLinks: [] });
       }
       if (url.includes('/api/InvoiceSettings') || url.includes('/api/Billing/payment-instructions')) {
         return jsonResponse({}, 403);
@@ -544,6 +557,154 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
 
     const manualDialog = await screen.findByRole('dialog', { name: /Record manual payment/i });
     expect(within(manualDialog).getByText(/BILL-411 — Divya/i)).toBeInTheDocument();
-    await waitFor(() => expect(within(manualDialog).getByLabelText('Amount received')).toHaveValue(200));
+    await waitFor(() => expect(within(manualDialog).getByLabelText('Amount received')).toHaveValue(224));
+  });
+
+  test('matches estimated total (Subtotal ₹234.53 + mixed 0%/5% GST ₹0.36 = ₹234.89) with saved invoice total and completes split payments', async () => {
+    let createdBill = null;
+    let paymentHistory = [];
+
+    global.fetch = jest.fn(async (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = (init.method || 'GET').toUpperCase();
+
+      if (url.includes('/api/hospital-payments/gateway-status')) {
+        return jsonResponse({ enabled: true, mode: 'Test', paymentLinksEnabled: true });
+      }
+      if (url.includes('/api/Billing/pharmacy') && method === 'GET') {
+        return jsonResponse(createdBill ? [createdBill] : []);
+      }
+      if (url.includes('/api/Billing/appointments') && !url.includes('/prescription') && !url.includes('/dispensed-medicines')) {
+        return jsonResponse([{ appointmentId: 3020, patientId: 2020, patientName: 'Meera', doctorName: 'Dr. Nair', branchId: 1 }]);
+      }
+      if (url.includes('/api/pharmacy/medicines')) {
+        return jsonResponse([
+          { id: 101, batchId: 485, name: 'Tab A (0%)', sellingPrice: 113.62, gst: 0, quantity: 20 },
+          { id: 102, batchId: 502, name: 'Tab B (5%)', sellingPrice: 2.43, gst: 5, quantity: 20 },
+        ]);
+      }
+      if (url.includes('/api/Billing/appointments/3020/prescription')) {
+        return jsonResponse({
+          prescriptionId: 250,
+          patientId: 2020,
+          medicines: [
+            { prescriptionItemId: 901, medicineId: 101, medicineName: 'Tab A (0%)', prescribedQuantity: 2 },
+            { prescriptionItemId: 902, medicineId: 102, medicineName: 'Tab B (5%)', prescribedQuantity: 3 },
+          ],
+        });
+      }
+      if (url.includes('/api/Billing/appointments/3020/dispensed-medicines')) {
+        return jsonResponse({
+          appointmentId: 3020,
+          subTotal: 234.53,
+          gstAmount: 0.36,
+          totalAmount: 234.89,
+          dispensedMedicines: [
+            { prescriptionItemId: 901, medicineId: 101, stockBatchId: 485, medicineName: 'Tab A (0%)', dispensedQuantity: 2, unitPrice: 113.62, gstPercentage: 0, lineTotal: 227.24, gstAmount: 0, lineTotalWithTax: 227.24 },
+            { prescriptionItemId: 902, medicineId: 102, stockBatchId: 502, medicineName: 'Tab B (5%)', dispensedQuantity: 3, unitPrice: 2.43, gstPercentage: 5, lineTotal: 7.29, gstAmount: 0.36, lineTotalWithTax: 7.65 },
+          ],
+        });
+      }
+      if (url.includes('/api/Billing/pharmacy') && method === 'POST') {
+        createdBill = {
+          id: 5001,
+          billingId: 5001,
+          invoiceNumber: 'BILL-5001',
+          appointmentId: 3020,
+          patientId: 2020,
+          patientName: 'Meera',
+          billingType: 'Pharmacy',
+          subTotal: 234.53,
+          gstPercentage: 0.15,
+          gstAmount: 0.36,
+          cgstAmount: 0.18,
+          sgstAmount: 0.18,
+          totalAmount: 234.89,
+          paidAmount: 0,
+          outstandingAmount: 234.89,
+          status: 'Pending',
+          paymentMode: 'Cash',
+          medicines: [
+            { prescriptionItemId: 901, medicineId: 101, stockBatchId: 485, medicineName: 'Tab A (0%)', dispensedQuantity: 2, unitPrice: 113.62, gstPercentage: 0, gstAmount: 0, totalAmount: 227.24, lineTotalWithTax: 227.24 },
+            { prescriptionItemId: 902, medicineId: 102, stockBatchId: 502, medicineName: 'Tab B (5%)', dispensedQuantity: 3, unitPrice: 2.43, gstPercentage: 5, gstAmount: 0.36, totalAmount: 7.29, lineTotalWithTax: 7.65 },
+          ],
+        };
+        return jsonResponse(createdBill);
+      }
+      if (url.includes('/api/Billing/5001/payment') && method === 'PATCH') {
+        const body = JSON.parse(init.body);
+        const newPaid = Number(((createdBill.paidAmount || 0) + body.amount).toFixed(2));
+        const remaining = Number((234.89 - newPaid).toFixed(2));
+        createdBill = {
+          ...createdBill,
+          paidAmount: newPaid,
+          outstandingAmount: remaining,
+          status: remaining <= 0 ? 'Paid' : 'PartiallyPaid',
+          paymentMode: body.paymentMode,
+        };
+        paymentHistory.push({ paymentMethod: body.paymentMode, amount: body.amount, referenceNumber: body.referenceNumber || '-' });
+        return jsonResponse({ ...createdBill, billId: 5001 });
+      }
+      if (url.includes('/api/Billing/5001/payments')) {
+        return jsonResponse({ billId: 5001, payments: paymentHistory });
+      }
+      if (url.includes('/api/Billing/5001')) {
+        return jsonResponse(createdBill);
+      }
+      if (url.includes('/api/hospital-payments/bills/5001/orders') && method === 'GET') {
+        return jsonResponse({ billingId: 5001, outstandingAmount: createdBill.outstandingAmount, reservedAmount: 0, availableAmount: createdBill.outstandingAmount, orders: [], paymentLinks: [] });
+      }
+      if (url.includes('/api/hospital-payments/bills/5001/orders') && method === 'POST') {
+        return jsonResponse({ id: 9001, orderId: 'ORD-5001', amount: 134.89, status: 'ACTIVE', paymentMethod: 'UPI_QR', qrData: 'data:image/png;base64,iVBORw0KGgo=' });
+      }
+      if (url.includes('/api/hospital-payments/orders/9001/sync')) {
+        createdBill = { ...createdBill, paidAmount: 234.89, outstandingAmount: 0, status: 'Paid', paymentMode: 'Cashfree' };
+        return jsonResponse({ orderId: 'ORD-5001', status: 'PAID', billing: createdBill });
+      }
+      if (url.includes('/api/InvoiceSettings') || url.includes('/api/Billing/payment-instructions')) {
+        return jsonResponse({}, 403);
+      }
+      return jsonResponse([]);
+    });
+
+    render(
+      <ToastProvider>
+        <PharmacyBilling />
+      </ToastProvider>
+    );
+
+    const apptSelect = await screen.findByLabelText(/Patient \/ Appointment/i);
+    await waitFor(() => expect(screen.getByRole('option', { name: /Meera/i })).toBeInTheDocument());
+    fireEvent.change(apptSelect, { target: { value: '3020' } });
+
+    await waitFor(() => expect(screen.getByText('Tab B (5%)')).toBeInTheDocument());
+    const summaryAside = document.querySelector('.phb-summary');
+    expect(within(summaryAside).getByText('Estimated total')).toBeInTheDocument();
+    expect(within(summaryAside).getByText('₹234.53')).toBeInTheDocument();
+    expect(within(summaryAside).getByText('₹0.36')).toBeInTheDocument();
+    expect(within(summaryAside).getByText('₹234.89')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Payment method/i), { target: { value: 'Cash' } });
+    const generateBtn = screen.getByRole('button', { name: /Verify Dispensing & Generate Bill/i });
+    await waitFor(() => expect(generateBtn).toBeEnabled());
+    fireEvent.click(generateBtn);
+
+    const manualDialog = await screen.findByRole('dialog', { name: /Record manual payment/i });
+    expect(within(summaryAside).getByText('Saved bill total')).toBeInTheDocument();
+    expect(within(summaryAside).getByText('₹234.89')).toBeInTheDocument();
+
+    const amountInput = within(manualDialog).getByLabelText('Amount received');
+    await waitFor(() => expect(amountInput).toHaveValue(234.89));
+    fireEvent.change(amountInput, { target: { value: '100' } });
+    fireEvent.click(within(manualDialog).getByRole('button', { name: 'Record payment' }));
+
+    const actionCard = await screen.findByRole('region', { name: /Payment actions for BILL-5001/i });
+    await waitFor(() => expect(within(actionCard).getByText(/Paid:\s*₹100\.00/i)).toBeInTheDocument());
+    expect(within(actionCard).getByText(/Due:\s*₹134\.89/i)).toBeInTheDocument();
+
+    const payBalanceButtons = screen.getAllByRole('button', { name: /Pay Balance \(Cashfree\)/i });
+    fireEvent.click(payBalanceButtons[0]);
+    const checkoutDialog = await screen.findByRole('dialog', { name: /Invoice payment/i });
+    await waitFor(() => expect(within(checkoutDialog).getByLabelText('Amount to pay')).toHaveValue(134.89));
   });
 });
