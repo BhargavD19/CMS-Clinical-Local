@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import DatePickerField from "../../components/DatePickerField";
-import { Activity, ArrowLeft, CalendarDays, CheckCircle, CreditCard, Edit3, Eye, FileText, FlaskConical, History, Minus, Pill, Plus, Printer, Receipt, RefreshCw, ShieldCheck, Sparkles, Stethoscope, Thermometer, Trash2 } from "lucide-react";
+import { Activity, ArrowLeft, CalendarDays, CheckCircle, CreditCard, Edit3, Eye, FileText, FlaskConical, History, Minus, Pill, Plus, Printer, Receipt, RefreshCw, ShieldCheck, Sparkles, Stethoscope, Thermometer, Trash2, X } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { PaymentStatusBadge, PaidStamp, formatPaidDateTime, formatPaymentStatusLabel } from "../../components/PaymentStatus";
 import { formatUtcDateTimeIST } from "../../utils/dateTimeFormat";
@@ -4374,7 +4374,22 @@ function ReceptionBilling() {
                     ) : null}
                     {paymentHistoryByBill[paymentHistoryKey] !== undefined ? (
                       <div className="rc-payment-history-panel">
-                        <strong>Payment history</strong>
+                        <div className="rc-payment-history-heading">
+                          <strong>Payment history</strong>
+                          <button
+                            type="button"
+                            className="rc-payment-history-close"
+                            onClick={() => setPaymentHistoryByBill((current) => {
+                              const next = { ...current };
+                              delete next[paymentHistoryKey];
+                              return next;
+                            })}
+                            title="Close payment history"
+                            aria-label="Close payment history"
+                          >
+                            <X size={16} />
+                          </button>
+                        </div>
                         {paymentHistoryLoadingId === paymentHistoryKey ? (
                           <p>Loading payment transactions...</p>
                         ) : paymentHistoryByBill[paymentHistoryKey].length ? (

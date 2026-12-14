@@ -20,7 +20,7 @@
 .phb-panel-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 20px; border-bottom: 1px solid #e5edf5; background: linear-gradient(110deg, var(--theme-primary-soft), var(--theme-primary-soft)); }
 .phb-panel-title > span { display: flex; align-items: center; gap: 10px; color: var(--theme-primary-dark); font-size: 15px; font-weight: 800; }
 .phb-panel-title > small { color: #64748b; font-size: 10px; font-weight: 600; }
-.phb-form { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 16px; padding: 20px; }
+.phb-form { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; padding: 20px; }
 .phb-form label { display: grid; min-width: 0; gap: 8px; color: #475569; font-size: 12px; font-weight: 650; }
 .pharmacy-billing-page :is(select, input) { min-height: 40px; width: 100%; box-sizing: border-box; border: 1px solid #dbe4ef; border-radius: 8px; padding: 9px 11px; color: #17243b; background: var(--theme-primary-soft); font: inherit; font-size: 12px; }
 .pharmacy-billing-page :is(select, input):focus { outline: 2px solid var(--theme-primary-soft); outline-offset: 1px; border-color: var(--theme-primary-glow); }
