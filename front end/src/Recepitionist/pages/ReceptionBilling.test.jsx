@@ -545,4 +545,141 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
     expect(window.open).not.toHaveBeenCalled();
     window.history.pushState({}, '', '/');
   });
+
+  test('Record payment opens Manual Payment screen instead of Pay invoice checkout and records partial Cash payment on OP invoice', async () => {
+    window.history.pushState({}, '', '/reception/billing');
+    let opBillState = {
+      billId: 4017,
+      billNumber: 'BILL-4017',
+      invoiceNumber: 'BILL-4017',
+      billingType: 'OP',
+      appointmentId: 91,
+      patientId: 2013,
+      patientName: 'Swathi',
+      doctorId: 1,
+      doctorName: 'Dr. Doctor',
+      hospitalId: 1,
+      branchId: 1,
+      consultationCharge: 500,
+      totalAmount: 500,
+      paidAmount: 0,
+      outstandingAmount: 500,
+      paymentMode: 'Cashfree',
+      status: 'Pending',
+      createdAt: new Date().toISOString(),
+    };
+    let patchBody = null;
+
+    global.fetch = jest.fn(async (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = (init.method || 'GET').toUpperCase();
+
+      if (url.includes('/api/Billing/appointments')) return jsonResponse([]);
+      if (url.endsWith('/api/Patient')) return jsonResponse([]);
+      if (url.includes('/api/Billing/op') && method === 'GET') return jsonResponse([opBillState]);
+      if (url.includes('/api/Billing/lab') || url.includes('/api/Billing/pharmacy')) return jsonResponse([]);
+      if (url.includes('/api/Billing/4017/payment') && method === 'PATCH') {
+        patchBody = JSON.parse(init.body);
+        opBillState = {
+          ...opBillState,
+          paidAmount: 200,
+          outstandingAmount: 300,
+          paymentMode: 'Cash',
+          status: 'PartiallyPaid',
+        };
+        return jsonResponse({
+          message: 'Payment recorded successfully.',
+          billId: 4017,
+          paymentId: 55,
+          billingType: 'OP',
+          amount: 200,
+          totalAmount: 500,
+          paidAmount: 200,
+          outstandingAmount: 300,
+          reservedAmount: 0,
+          availableAmount: 300,
+          status: 'PartiallyPaid',
+          paymentMode: 'Cash',
+          referenceNumber: patchBody.referenceNumber,
+        });
+      }
+      if (url.includes('/api/Billing/4017') && method === 'GET') {
+        return jsonResponse({
+          id: 4017,
+          invoiceNumber: 'BILL-4017',
+          patientId: 2013,
+          patientName: 'Swathi',
+          billingType: 'OP',
+          consultationCharge: 500,
+          totalAmount: 500,
+          paidAmount: opBillState.paidAmount,
+          outstandingAmount: opBillState.outstandingAmount,
+          paymentMode: opBillState.paymentMode,
+          status: opBillState.status,
+          createdAt: opBillState.createdAt,
+        });
+      }
+      if (url.includes('/api/hospital-payments/bills/4017/orders')) {
+        return jsonResponse({
+          billingId: 4017,
+          outstandingAmount: opBillState.outstandingAmount,
+          reservedAmount: 0,
+          availableAmount: opBillState.outstandingAmount,
+          orders: [],
+          paymentLinks: [],
+        });
+      }
+      if (url.includes('/api/hospital-payments/gateway-status')) {
+        return jsonResponse({ enabled: true, mode: 'Test', paymentLinksEnabled: true });
+      }
+      if (url.includes('/api/InvoiceSettings') || url.includes('/api/Billing/payment-instructions')) {
+        return jsonResponse({});
+      }
+      return jsonResponse([]);
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/reception/billing']}>
+        <ToastProvider>
+          <ReceptionBilling />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    const recordBtn = await screen.findByRole('button', { name: /Record manual payment/i });
+    fireEvent.click(recordBtn);
+
+    const manualDialog = await screen.findByRole('dialog', { name: /Record manual payment/i });
+    expect(screen.queryByRole('dialog', { name: /Invoice payment/i })).not.toBeInTheDocument();
+    expect(within(manualDialog).getByText(/BILL-4017 — Swathi/i)).toBeInTheDocument();
+
+    const amountInput = within(manualDialog).getByLabelText('Amount received');
+    await waitFor(() => expect(amountInput).toHaveValue(500));
+
+    fireEvent.change(amountInput, { target: { value: '200.00' } });
+    fireEvent.change(within(manualDialog).getByLabelText('Payment notes (optional)'), {
+      target: { value: 'Cash received at counter' },
+    });
+    fireEvent.click(within(manualDialog).getByRole('button', { name: 'Record payment' }));
+
+    await waitFor(() => {
+      expect(patchBody).toEqual({
+        paymentMode: 'Cash',
+        amount: 200,
+        referenceNumber: 'Cash received at counter',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /Record manual payment/i })).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText(/Due:\s*₹300\.00/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Record manual payment/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Pay invoice/i }));
+    const onlineDialog = await screen.findByRole('dialog', { name: /Invoice payment/i });
+    await waitFor(() => {
+      expect(within(onlineDialog).getByLabelText('Amount to pay')).toHaveValue(300);
+    });
+  });
 });

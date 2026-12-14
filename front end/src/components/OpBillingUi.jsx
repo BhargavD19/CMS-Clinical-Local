@@ -387,6 +387,288 @@ const normalizeCheckoutMethod = (value) => {
   return 'upi';
 };
 
+const normalizeManualPaymentMethod = (value) => {
+  const key = String(value || '').trim().toLowerCase();
+  if (key === 'upi') return 'UPI';
+  if (key === 'card') return 'Card';
+  return 'Cash';
+};
+
+const trapDialogTabFocus = (event) => {
+  if (event.key !== 'Tab') return;
+  const items = [...event.currentTarget.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, a[href]')];
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+};
+
+export function ManualPaymentModal({ invoice, onClose, onSubmit, canPay = true, initialMethod = 'Cash' }) {
+  const id = invoice?.billingId ?? invoice?.BillingId ?? invoice?.billId ?? invoice?.BillId ?? invoice?.invoiceId ?? invoice?.id ?? invoice?.Id;
+  const [bill, setBill] = useState(invoice || {});
+  const [ready, setReady] = useState(false);
+  const [paymentMethod, setPaymentMethod] = useState(() => normalizeManualPaymentMethod(initialMethod));
+  const [amount, setAmount] = useState('');
+  const [referenceNumber, setReferenceNumber] = useState('');
+  const [billingOrders, setBillingOrders] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const lock = useRef(false);
+  const previousFocus = useRef(typeof document !== 'undefined' ? document.activeElement : null);
+
+  const { total, paid, balance } = checkoutAmounts(bill);
+  const reservedAmount = Number(billingOrders?.reservedAmount ?? 0);
+  const hasReservation = reservedAmount > 0 && billingOrders?.availableAmount != null;
+  const availableAmount = hasReservation
+    ? Math.max(0, Math.min(balance, Number(billingOrders.availableAmount)))
+    : balance;
+
+  useEffect(() => {
+    let active = true;
+    setReady(false);
+    setError('');
+    setBillingOrders(null);
+    if (!id) {
+      setError('Save this invoice before recording a manual payment.');
+      return undefined;
+    }
+
+    Promise.allSettled([fetchInvoiceForCheckout(id), fetchHospitalBillingOrders(id)]).then(([billResult, ordersResult]) => {
+      if (!active) return;
+      if (billResult.status === 'rejected') {
+        setError(billResult.reason?.message || 'Unable to load invoice.');
+        return;
+      }
+      const fresh = { ...(invoice || {}), ...checkoutInvoice(billResult.value) };
+      setBill(fresh);
+      const figures = checkoutAmounts(fresh);
+      const ordersData = ordersResult.status === 'fulfilled' ? unwrapPaymentData(ordersResult.value) : null;
+      if (ordersData) setBillingOrders(ordersData);
+      const initialAmount = ordersData?.reservedAmount > 0 && ordersData?.availableAmount != null
+        ? Math.max(0, Math.min(figures.balance, Number(ordersData.availableAmount)))
+        : figures.balance;
+      setAmount(initialAmount > 0 ? initialAmount.toFixed(2) : '0.00');
+      setReady(true);
+    });
+
+    const original = previousFocus.current;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      active = false;
+      document.body.style.overflow = previousOverflow;
+      original?.focus?.();
+    };
+  }, [id]);
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    if (lock.current) return;
+    setError('');
+
+    if (!ready || !canPay) {
+      setError('You cannot record a manual payment for this invoice.');
+      return;
+    }
+    if (availableAmount <= 0) {
+      setError(
+        reservedAmount > 0
+          ? 'The remaining balance is reserved by an active online payment request. Cancel it in Pay invoice first.'
+          : 'This invoice has no remaining balance to collect.'
+      );
+      return;
+    }
+
+    let parsedAmount;
+    try {
+      parsedAmount = paymentAmount(amount);
+    } catch (validationError) {
+      setError(validationError.message);
+      return;
+    }
+
+    if (parsedAmount > availableAmount) {
+      setError(
+        reservedAmount > 0
+          ? `Amount exceeds the unreserved balance (${formatCurrency(availableAmount)}).`
+          : `Amount exceeds the outstanding balance (${formatCurrency(availableAmount)}).`
+      );
+      return;
+    }
+
+    const trimmedReference = String(referenceNumber || '').trim();
+    if (paymentMethod !== 'Cash' && !trimmedReference) {
+      setError(`Transaction reference is required for ${paymentMethod} payments.`);
+      return;
+    }
+    if (trimmedReference.length > 150) {
+      setError('Payment notes or reference number must be 150 characters or fewer.');
+      return;
+    }
+
+    lock.current = true;
+    setBusy(true);
+    try {
+      await onSubmit?.({
+        bill,
+        paymentMode: paymentMethod,
+        amount: parsedAmount,
+        referenceNumber: trimmedReference,
+      });
+      onClose?.();
+    } catch (failure) {
+      setError(failure?.message || 'Unable to record manual payment.');
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  };
+
+  const invoiceLabel = bill.invoiceNumber || bill.invoiceNo || bill.billNumber || invoice?.invoiceNo || invoice?.billNumber || `Invoice #${id}`;
+  const patientLabel = bill.patientName || bill.customerName || invoice?.patientName || 'Patient';
+  const statusLabel = balance === 0 && ready ? 'Paid' : paid > 0 ? 'Partially paid' : 'Pending';
+
+  return createPortal(
+    <div
+      className="invoice-checkout-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Record manual payment"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && !busy) onClose?.();
+        trapDialogTabFocus(event);
+      }}
+    >
+      <section className="manual-payment-card">
+        <header className="manual-payment-header">
+          <button
+            type="button"
+            className="manual-payment-close"
+            aria-label="Close manual payment"
+            autoFocus
+            onClick={onClose}
+            disabled={busy}
+          >
+            <X size={20} />
+          </button>
+          <div className="manual-payment-title-row">
+            <div>
+              <span className="manual-payment-eyebrow">MANUAL PAYMENT</span>
+              <h2>Record payment</h2>
+              <p className="manual-payment-subtitle">{invoiceLabel} — {patientLabel}</p>
+            </div>
+            <span className={`invoice-checkout-badge ${balance === 0 && ready ? 'is-paid' : ''}`}>
+              {statusLabel}
+            </span>
+          </div>
+          <div className="manual-payment-totals">
+            <div>
+              <span>Total</span>
+              <strong>{formatCurrency(total)}</strong>
+            </div>
+            <div>
+              <span>Paid</span>
+              <strong className="manual-payment-paid">{formatCurrency(paid)}</strong>
+            </div>
+            <div>
+              <span>Outstanding</span>
+              <strong>{formatCurrency(balance)}</strong>
+            </div>
+          </div>
+        </header>
+
+        <form className="manual-payment-body" onSubmit={handleSubmit} noValidate>
+          {!ready && !error ? <p className="manual-payment-status" role="status">Loading current invoice balance...</p> : null}
+
+          {ready && balance > 0 && reservedAmount > 0 ? (
+            <div className="invoice-checkout-pending" role="region" aria-label="Reserved online balance">
+              <strong>{formatCurrency(reservedAmount)} reserved by active online payment</strong>
+              <p>Available for manual collection: <strong>{formatCurrency(availableAmount)}</strong>. Cancel pending Cashfree requests in Pay invoice to collect the full balance manually.</p>
+            </div>
+          ) : null}
+
+          <label className="manual-payment-field">
+            <span>Payment method</span>
+            <select
+              aria-label="Payment method"
+              value={paymentMethod}
+              disabled={!ready || busy || availableAmount <= 0}
+              onChange={(event) => {
+                setPaymentMethod(event.target.value);
+                setError('');
+              }}
+            >
+              <option value="Cash">Cash</option>
+              <option value="UPI">UPI</option>
+              <option value="Card">Card</option>
+            </select>
+          </label>
+
+          <label className="manual-payment-field">
+            <span>Amount received (₹)</span>
+            <input
+              aria-label="Amount received"
+              type="number"
+              min="0.01"
+              max={availableAmount > 0 ? availableAmount : undefined}
+              step="0.01"
+              value={amount}
+              disabled={!ready || busy || availableAmount <= 0}
+              onChange={(event) => {
+                setAmount(event.target.value);
+                setError('');
+              }}
+            />
+            {ready && availableAmount > 0 ? (
+              <small className="manual-payment-hint">
+                Enter full or partial amount up to {formatCurrency(availableAmount)}.
+              </small>
+            ) : null}
+          </label>
+
+          <label className="manual-payment-field">
+            <span>{paymentMethod === 'Cash' ? 'Payment notes (optional)' : 'Transaction reference'}</span>
+            <input
+              aria-label={paymentMethod === 'Cash' ? 'Payment notes (optional)' : 'Transaction reference'}
+              type="text"
+              maxLength={150}
+              placeholder={
+                paymentMethod === 'Cash'
+                  ? 'Cash received at counter'
+                  : paymentMethod === 'UPI'
+                    ? 'Enter UPI transaction / UTR reference'
+                    : 'Enter card approval / slip reference'
+              }
+              value={referenceNumber}
+              disabled={!ready || busy || availableAmount <= 0}
+              onChange={(event) => {
+                setReferenceNumber(event.target.value);
+                setError('');
+              }}
+            />
+          </label>
+
+          {error ? <p role="alert" className="invoice-checkout-error">{error}</p> : null}
+
+          <div className="manual-payment-actions">
+            <button type="button" className="manual-payment-cancel" onClick={onClose} disabled={busy}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="manual-payment-submit"
+              disabled={!canPay || !ready || busy || availableAmount <= 0}
+            >
+              {busy ? 'Recording...' : 'Record payment'}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>,
+    document.body
+  );
+}
+
 export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = true, initialMethod = 'upi' }) {
   const id = invoice?.billingId ?? invoice?.BillingId ?? invoice?.billId ?? invoice?.BillId ?? invoice?.invoiceId ?? invoice?.id ?? invoice?.Id;
   const [bill, setBill] = useState(invoice || {}), [ready, setReady] = useState(false);
