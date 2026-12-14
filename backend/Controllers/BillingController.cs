@@ -2288,6 +2288,10 @@ public class BillingController : ControllerBase
         if (normalizedMethod != "Cash" && string.IsNullOrWhiteSpace(dto.ReferenceNumber))
             return BadRequest(new { message = "Transaction reference is required for UPI or Card payments." });
 
+        var reference = dto.ReferenceNumber?.Trim();
+        if (!string.IsNullOrEmpty(reference) && reference.Length > 150)
+            return BadRequest(new { message = "Payment notes or reference number must be 150 characters or fewer." });
+
         // Serialize concurrent payment requests to prevent duplicate ledger entries.
         await using var tx = await _context.Database.BeginTransactionAsync(
             System.Data.IsolationLevel.Serializable);
@@ -2330,8 +2334,7 @@ public class BillingController : ControllerBase
             return BadRequest(new { message = "Payment amount must be positive with at most two decimal places." });
         if (amountToCollect > available)
             return Conflict(new { message = "Payment exceeds unreserved balance. Reconcile existing QR, checkout or payment links first.", outstandingAmount = outstanding, reservedAmount = reserved.Value, availableAmount = available });
-        var reference = dto.ReferenceNumber?.Trim();
-        if (!string.IsNullOrEmpty(reference) && await _context.BillingPaymentTransactions.AnyAsync(x =>
+        if (normalizedMethod != "Cash" && !string.IsNullOrEmpty(reference) && await _context.BillingPaymentTransactions.AnyAsync(x =>
             x.HospitalId == HospitalId && x.PaymentMethod == normalizedMethod && x.ReferenceNumber == reference && x.Status == "Paid"))
             return Conflict(new { message = "This payment reference has already been recorded." });
         var mixed = await _context.BillingPaymentTransactions.AnyAsync(x => x.HospitalId == HospitalId &&
@@ -2345,7 +2348,7 @@ public class BillingController : ControllerBase
             BranchId = bill.BranchId,
             Amount = amountToCollect,
             PaymentMethod = normalizedMethod,
-            ReferenceNumber = dto.ReferenceNumber?.Trim(),
+            ReferenceNumber = string.IsNullOrEmpty(reference) ? null : reference,
             Status = "Paid",
             PaidAt = now,
             CreatedAt = now
@@ -2371,6 +2374,8 @@ public class BillingController : ControllerBase
             paymentId = payment.Id,
             billingType = bill.BillingType,
             amount = payment.Amount,
+            totalAmount = bill.TotalAmount,
+            paidAmount = newCollected,
             outstandingAmount = Math.Max(0m, bill.TotalAmount - newCollected),
             reservedAmount = reserved.Value,
             availableAmount = Math.Max(0m, bill.TotalAmount - newCollected - reserved.Value),
