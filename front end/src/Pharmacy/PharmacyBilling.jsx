@@ -195,6 +195,9 @@ export default function PharmacyBilling() {
           const status = unwrapPaymentData(response);
           if (status && typeof status === "object" && "enabled" in status) {
             setGatewayStatus(status);
+            if (status.enabled === false) {
+              setPaymentMethod((current) => (current === "Cashfree" ? "Cash" : current));
+            }
           }
         })
         .catch(() => {}),
@@ -425,38 +428,6 @@ export default function PharmacyBilling() {
     }
   };
 
-  const recordPayment = async (bill) => {
-
-    const fresh = await hydrateBill(bill);
-
-    setSelected(fresh);
-
-    if (isPaid(fresh)) return fresh;
-
-    try {
-
-      await pharmacyRequest(API_ENDPOINTS.billing.payment, {
-
-        method: "PATCH", params: { billId: idOf(fresh) }, body: { paymentMode: paymentMethod, referenceNumber: paymentMethod === "Cash" ? "" : paymentReference.trim() },
-
-      });
-
-      const confirmed = await hydrateBill(fresh);
-
-      setSelected(confirmed); setPayments(null);
-
-      if (!isPaid(confirmed)) throw new Error("The backend has not confirmed Paid status. Refresh this invoice before retrying payment.");
-
-      return confirmed;
-
-    } catch (failure) {
-
-      throw new Error("Invoice " + invoiceOf(fresh) + " is saved, but payment could not be confirmed. " + failure.message + " Use the saved invoice to retry; do not generate another bill.");
-
-    }
-
-  };
-
   const create = () => run(async () => {
 
     if (!appointment || !prescription || !pricedRows.length || invalidRows) throw new Error("Select an appointment with prescribed medicines and enter positive whole quantities. Medicine IDs and prices must be available from the backend.");
@@ -545,25 +516,22 @@ export default function PharmacyBilling() {
       setBillNotice(`Invoice ${invoiceOf(bill)} was saved, but its saved quantities or total could not be verified. Payment is blocked for this session; review the invoice. No payment was recorded.`);
       return;
     }
-    if (!invoiceLines.length || number(amountOf(bill)) === null || Math.abs(Number(amountOf(bill)) - totals.total) > .01) {
-      setPaymentReviewBlockedId(String(id));
-      setBillNotice(`Invoice ${invoiceOf(bill)} was saved, but its line items or total cannot be verified. Payment is blocked for this session. No payment was recorded.`);
-      return;
-    }
     const useCashfreeCheckout = isCashfreeMode(paymentMethod) && gatewayStatus?.enabled !== false;
     setBillNotice(
       useCashfreeCheckout
         ? `Invoice ${invoiceOf(bill)} saved and quantities verified. Complete Cashfree payment in the checkout dialog.`
-        : `Invoice ${invoiceOf(bill)} saved and quantities verified. Review the invoice and click Record collected payment to complete payment.`
+        : `Invoice ${invoiceOf(bill)} saved and quantities verified. Record full or partial manual payment in the dialog or below.`
     );
     toast.success(
       useCashfreeCheckout
         ? `Invoice ${invoiceOf(bill)} created. Opening Cashfree checkout...`
-        : `Invoice ${invoiceOf(bill)} created. Payment has not been recorded.`
+        : `Invoice ${invoiceOf(bill)} created. Opening Record payment...`
     );
     await load();
     if (useCashfreeCheckout) {
       setCheckoutBill(bill);
+    } else {
+      setManualPaymentBill(bill);
     }
   });
 
@@ -631,26 +599,6 @@ export default function PharmacyBilling() {
       throw new Error("Invoice " + invoiceOf(targetBill) + " could not record payment. " + failure.message);
     }
   };
-
-  const collectPayment = () => run(async () => {
-    if (selected && String(idOf(selected)) === paymentReviewBlockedId) {
-      throw new Error("This invoice failed quantity or amount verification. Resolve the mismatch before payment.");
-    }
-    if (isCashfreeMode(paymentMethod) && gatewayStatus?.enabled !== false) {
-      await openCashfreeCheckout(selected);
-      return;
-    }
-    try {
-
-      const paidBill = await recordPayment(selected);
-
-      if (String(idOf(paidBill)) === createdBillId) setSavedBill(paidBill);
-
-      toast.success("Payment successful. The paid bill is saved in the ledger.");
-
-    } finally { await load(); }
-
-  });
 
   const printBill = (invoice) => run(async () => {
     const bill = await view(invoice);
@@ -743,6 +691,24 @@ export default function PharmacyBilling() {
 
   const showManualReferenceInput = paymentMethod !== "Cash" && gatewayStatus?.enabled === false;
   const cashfreeActive = gatewayStatus?.enabled !== false;
+  const liveExistingBill = existingAppointmentBill
+    ? bills.find((bill) => String(idOf(bill)) === String(idOf(existingAppointmentBill))) ||
+      (appointmentId ? billForAppointment(bills, appointmentId) : null) ||
+      existingAppointmentBill
+    : null;
+  const activeComposerBill = liveExistingBill || (savedBill
+    ? bills.find((bill) => String(idOf(bill)) === String(idOf(savedBill))) || savedBill
+    : null);
+  const ledgerSectionRef = useRef(null);
+
+  const openBillHistory = (bill) => run(async () => {
+    await view(bill);
+    const result = await pharmacyRequest(API_ENDPOINTS.billing.paymentHistory, { params: { billId: idOf(bill) } });
+    const list = collection(result, ["payments", "transactions", "paymentTransactions"]);
+    if (!list) throw new Error("Unexpected payment history response.");
+    setPayments(list);
+    ledgerSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  });
 
   return <section className="pharmacy-billing-page">
 
@@ -793,9 +759,80 @@ export default function PharmacyBilling() {
 
       <section className="phb-panel"><header className="phb-panel-title"><span><Pill size={20} />Create Pharmacy Bill</span><small>Medicine dispensary</small></header>
 
-        <div className="phb-form"><label>Patient / Appointment<select value={appointmentId} disabled={busy || loading} onChange={(event) => chooseAppointment(event.target.value)}><option value="">Select patient appointment</option>{appointments.map((item) => { const id = field(item, "appointmentId", "id"); return <option key={id} value={id}>{field(item, "displayText") || `${field(item, "patientName")} — Appointment ${id}`}</option>; })}</select></label><label>Payment method<select disabled={busy} value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="Cashfree">{gatewayStatus?.enabled ? `Cashfree (${gatewayStatus.mode || "Test"} · UPI QR / Card / Link)` : gatewayStatus?.enabled === false ? "Cashfree (Unavailable)" : "Cashfree (Online)"}</option><option value="UPI">UPI</option><option value="Card">Card</option><option value="Cash">Cash</option></select>{gatewayStatus?.enabled === true ? <small>Cashfree {gatewayStatus.mode || "Test"} active (Dynamic UPI QR{gatewayStatus.paymentLinksEnabled ? ", Card, NetBanking & Payment Link" : ", Card & NetBanking"})</small> : gatewayStatus?.enabled === false ? <small className="phb-invalid">Cashfree unavailable: {gatewayStatus.reason || "Check Admin Payment Settings"}. Manual Cash collection available.</small> : null}</label>{showManualReferenceInput && <label>Payment reference number<input type="text" value={paymentReference} disabled={busy} placeholder="Transaction / UTR / reference number" onChange={(event) => setPaymentReference(event.target.value)} /></label>}</div>
+        <div className="phb-form"><label>Patient / Appointment<select value={appointmentId} disabled={busy || loading} onChange={(event) => chooseAppointment(event.target.value)}><option value="">Select patient appointment</option>{appointments.map((item) => { const id = field(item, "appointmentId", "id"); return <option key={id} value={id}>{field(item, "displayText") || `${field(item, "patientName")} — Appointment ${id}`}</option>; })}</select></label><label>Payment method<select disabled={busy} value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><optgroup label={cashfreeActive ? "Cashfree (Online Gateway)" : "Online Gateway (Unavailable)"}><option value="Cashfree" disabled={gatewayStatus?.enabled === false}>{gatewayStatus?.enabled ? `Cashfree (${gatewayStatus.mode || "Test"} · UPI QR / Card / Link)` : gatewayStatus?.enabled === false ? "Cashfree (Unavailable)" : "Cashfree (Online)"}</option><option value="UPI" disabled={gatewayStatus?.enabled === false}>UPI</option><option value="Card" disabled={gatewayStatus?.enabled === false}>Card</option></optgroup><optgroup label="Manual Counter Collection"><option value="Cash">Cash (Manual collection)</option></optgroup></select>{gatewayStatus?.enabled === true ? <small>Cashfree {gatewayStatus.mode || "Test"} active (Dynamic UPI QR{gatewayStatus.paymentLinksEnabled ? ", Card, NetBanking & Payment Link" : ", Card & NetBanking"}). Manual Cash, UPI &amp; Card collection is available via Record payment.</small> : gatewayStatus?.enabled === false ? <small className="phb-invalid">Cashfree unavailable: {gatewayStatus.reason || "Check Admin Payment Settings"}. Manual collection is available.</small> : null}</label>{showManualReferenceInput && <label>Payment reference number<input type="text" value={paymentReference} disabled={busy} placeholder="Transaction / UTR / reference number" onChange={(event) => setPaymentReference(event.target.value)} /></label>}</div>
 
-        {existingAppointmentBill && <div className="phb-bill-notice" role="status">This appointment already has invoice {invoiceOf(existingAppointmentBill)}. Quantity changes and duplicate billing are blocked. Find the invoice below to view or collect payment.</div>}
+        {liveExistingBill && <div className="phb-bill-notice" role="status">This appointment already has invoice {invoiceOf(liveExistingBill)}. Quantity changes and duplicate billing are blocked.</div>}
+        {activeComposerBill && idOf(activeComposerBill) && (
+          <div className="phb-invoice-action-card" role="region" aria-label={`Payment actions for ${invoiceOf(activeComposerBill)}`}>
+            <div className="phb-invoice-action-head">
+              <div>
+                <strong>{field(activeComposerBill, "patientName") || field(appointment, "patientName") || "Patient"} — {invoiceOf(activeComposerBill)}</strong>
+                <div className="phb-invoice-action-amount">{money(amountOf(activeComposerBill))}</div>
+                {!isPaid(activeComposerBill) && paidAmountOf(activeComposerBill) > 0 ? (
+                  <div className="phb-invoice-action-split">
+                    <span className="phb-paid-text">Paid: {money(paidAmountOf(activeComposerBill))}</span>
+                    <span className="phb-due-text">Due: {money(outstandingAmountOf(activeComposerBill))}</span>
+                  </div>
+                ) : null}
+              </div>
+              <span className={`phb-status ${isPaid(activeComposerBill) ? "is-paid" : paidAmountOf(activeComposerBill) > 0 || statusOf(activeComposerBill).toLowerCase() === "partially paid" ? "is-partial" : ""}`}>
+                {statusOf(activeComposerBill)}
+              </span>
+            </div>
+            {!isPaid(activeComposerBill) && String(idOf(activeComposerBill)) !== paymentReviewBlockedId ? (
+              <div className="phb-invoice-action-primary">
+                <button
+                  type="button"
+                  className="phb-action-tile phb-action-tile--manual"
+                  disabled={busy}
+                  onClick={() => run(() => openManualPayment(activeComposerBill))}
+                >
+                  <CreditCard size={18} />
+                  <span>Record payment</span>
+                  <small>Manual cash collection</small>
+                </button>
+                {cashfreeActive ? (
+                  <button
+                    type="button"
+                    className="phb-action-tile phb-action-tile--online"
+                    disabled={busy}
+                    onClick={() => run(() => openCashfreeCheckout(activeComposerBill))}
+                  >
+                    <CreditCard size={18} />
+                    <span>{paidAmountOf(activeComposerBill) > 0 ? "Pay Balance (Cashfree)" : "Pay with Cashfree"}</span>
+                    <small>Online payment</small>
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            <div className="phb-invoice-action-links">
+              <button
+                type="button"
+                className="phb-link-btn"
+                disabled={busy}
+                onClick={() => run(async () => { await view(activeComposerBill); ledgerSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" }); })}
+              >
+                <Eye size={15} />View Bill
+              </button>
+              <button
+                type="button"
+                className="phb-link-btn"
+                disabled={busy}
+                onClick={() => printBill(activeComposerBill)}
+              >
+                <Printer size={15} />Print Bill
+              </button>
+              <button
+                type="button"
+                className="phb-link-btn"
+                disabled={busy}
+                onClick={() => openBillHistory(activeComposerBill)}
+              >
+                <History size={15} />Payment history
+              </button>
+            </div>
+          </div>
+        )}
           {appointment && <div className="phb-patient-strip"><span>Patient<strong>{field(appointment, "patientName") || "—"}</strong></span><span>Patient ID<strong>{field(appointment, "patientId") || "—"}</strong></span><span>Doctor<strong>{field(appointment, "doctorName") || "—"}</strong></span></div>}
 
         <div className="phb-item-heading"><strong>Medicine Items</strong><span>Price × selected quantity</span></div>
@@ -810,11 +847,11 @@ export default function PharmacyBilling() {
 
     </div>
 
-    <section className="phb-panel phb-ledger"><nav className="pharmacy-pagination" aria-label="Table pages">
+    <section className="phb-panel phb-ledger" ref={ledgerSectionRef}><nav className="pharmacy-pagination" aria-label="Table pages">
  <button type="button" disabled={currentPage === 0} onClick={() => changePage(currentPage - 1)}>Previous</button>
  {Array.from({ length: Math.min(10, pageCount) }, (_, index) => Math.min(Math.max(0, currentPage - 4), Math.max(0, pageCount - 10)) + index).map(page => <button type="button" key={page} aria-current={page === currentPage ? 'page' : undefined} onClick={() => changePage(page)}>{page + 1}</button>)}
  <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => changePage(currentPage + 1)}>Next</button>
- </nav><header className="phb-panel-title"><span><ReceiptText size={20} />Saved Pharmacy Bills</span><small>{paidBills.length} paid · {bills.length - paidBills.length} pending</small></header><div className="phb-ledger-toolbar"><label><Search size={17} /><input type="search" aria-label="Search pharmacy bills" placeholder="Search patient or invoice..." value={search} onChange={(event) => setSearch(event.target.value)} /></label><select aria-label="Filter payment status" value={billFilter} onChange={(event) => setBillFilter(event.target.value)}><option value="all">All bills</option><option value="paid">Paid bills</option><option value="pending">Pending bills</option></select></div><div className="phb-table-scroll"><table className="phb-table"><thead><tr><th>Patient & Invoice</th><th data-column-kind="center">Date</th><th>Payment Status</th><th data-column-kind="center">Total Amount</th><th data-column-kind="center" style={{ textAlign: "center" }}>Actions</th></tr></thead><tbody>{loading && !bills.length ? <tr><td colSpan={5}>Loading saved bills...</td></tr> : !filteredBills.length ? <tr><td colSpan={5}>No pharmacy bills found.</td></tr> : pageRows.map((bill, index) => <React.Fragment key={idOf(bill) || index}><tr className={selected && String(idOf(selected)) === String(idOf(bill)) ? "phb-history-owner" : ""}><td><strong>{field(bill, "patientName") || "—"}</strong><small>#{invoiceOf(bill)}</small></td><td>{String(field(bill, "createdAt", "billDate", "invoiceDate") || "—").slice(0, 10)}</td><td><span className={`phb-status ${isPaid(bill) ? "is-paid" : paidAmountOf(bill) > 0 || statusOf(bill).toLowerCase() === "partially paid" ? "is-partial" : ""}`}>{statusOf(bill)}</span></td><td><strong>{money(amountOf(bill))}</strong>{!isPaid(bill) && paidAmountOf(bill) > 0 && <><small style={{ display: "block", color: "#0f766e" }}>Paid: {money(paidAmountOf(bill))}</small><small style={{ display: "block", color: "#b45309" }}>Due: {money(outstandingAmountOf(bill))}</small></>}</td><td><div className="phb-ledger-actions">{!isPaid(bill) && <button type="button" className="phb-button phb-button-light" disabled={busy || !idOf(bill) || String(idOf(bill)) === paymentReviewBlockedId} onClick={() => run(() => openManualPayment(bill))}><CreditCard size={16} />Record payment</button>}{!isPaid(bill) && cashfreeActive && <button type="button" className="phb-button phb-button-primary" disabled={busy || !idOf(bill) || String(idOf(bill)) === paymentReviewBlockedId} onClick={() => run(() => openCashfreeCheckout(bill))}><CreditCard size={16} />{paidAmountOf(bill) > 0 ? "Pay Balance (Cashfree)" : "Pay with Cashfree"}</button>}<button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => run(() => view(bill))}><Eye size={16} />View Bill</button><button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => printBill(bill)}><Printer size={16} />Print Bill</button><button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => run(async () => { await view(bill); const result = await pharmacyRequest(API_ENDPOINTS.billing.paymentHistory, { params: { billId: idOf(bill) } }); const list = collection(result, ["payments", "transactions", "paymentTransactions"]); if (!list) throw new Error("Unexpected payment history response."); setPayments(list); })}><History size={16} />Payment history</button></div></td></tr>{payments !== null && String(idOf(selected)) === String(idOf(bill)) && <tr className="phb-history-expansion"><td colSpan={5}><div className="phb-history phb-row-history"><header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "12px" }}><h4 style={{ margin: 0 }}>Payment Transactions</h4><button type="button" className="phb-icon-button" aria-label="Close payment history" title="Close payment history" disabled={busy} onClick={() => { setPayments(null); setSelected(null); }}><X size={18} /></button></header>{payments.length ? payments.map((payment, index) => <div key={index}><span>{field(payment, "paymentMethod", "method") || "Payment"}</span><strong>{money(field(payment, "amount", "paidAmount", "paymentAmount"))}</strong><span>{field(payment, "paymentDate", "paidDate", "createdAt")}</span><span>{field(payment, "transactionId", "referenceNumber", "reference") || "-"}</span></div>) : <p>No payment transactions recorded.</p>}</div></td></tr>}{selected && payments === null && String(idOf(selected)) === String(idOf(bill)) && <tr className="phb-bill-expansion"><td colSpan={5}><section className="phb-panel phb-saved-detail"><header className="phb-panel-title"><span><ReceiptText size={20} />Invoice {invoiceOf(selected)}</span><button className="phb-icon-button" aria-label="Close bill details" disabled={busy} onClick={() => setSelected(null)}><X size={18} /></button></header><div className="phb-invoice-summary"><div><small>Patient</small><strong>{field(selected, "patientName") || "—"}</strong></div><div><small>Saved total</small><strong>{money(amountOf(selected))}</strong></div><div><small>Paid / Balance due</small><strong>{money(paidAmountOf(selected))} / {money(outstandingAmountOf(selected))}</strong></div><span className={`phb-status ${isPaid(selected) ? "is-paid" : paidAmountOf(selected) > 0 || statusOf(selected).toLowerCase() === "partially paid" ? "is-partial" : ""}`}>{statusOf(selected)}</span></div>{selectedLines.length > 0 && <div className="phb-table-scroll"><table className="phb-table"><thead><tr><th>Medicine</th><th data-column-kind="number">Quantity</th><th data-column-kind="number">Unit price</th><th data-column-kind="number">Amount</th></tr></thead><tbody>{selectedLines.map((row, index) => <tr key={index}><td>{lineName(row)}</td><td>{field(row, "quantity", "dispensedQuantity", "prescribedQuantity")}</td><td>{money(field(row, "unitPrice", "sellingPrice", "price"))}</td><td>{money(field(row, "totalAmount", "amount", "lineTotal"))}</td></tr>)}</tbody></table></div>}<div className="phb-detail-actions"><button className="phb-button phb-button-light" disabled={busy} onClick={() => run(() => view(selected))}><RefreshCw size={16} />Refresh status</button><button className="phb-button phb-button-primary" disabled={busy || isPaid(selected) || number(amountOf(selected)) === null || String(idOf(selected)) === paymentReviewBlockedId} onClick={collectPayment}><CreditCard size={17} />{isPaid(selected) ? "Paid" : isCashfreeMode(paymentMethod) && cashfreeActive ? `Pay with Cashfree (${paymentMethod})` : `Record collected payment · ${paymentMethod}`}</button></div></section></td></tr>}</React.Fragment>)}</tbody></table></div></section>
+ </nav><header className="phb-panel-title"><span><ReceiptText size={20} />Saved Pharmacy Bills</span><small>{paidBills.length} paid · {bills.length - paidBills.length} pending</small></header><div className="phb-ledger-toolbar"><label><Search size={17} /><input type="search" aria-label="Search pharmacy bills" placeholder="Search patient or invoice..." value={search} onChange={(event) => setSearch(event.target.value)} /></label><select aria-label="Filter payment status" value={billFilter} onChange={(event) => setBillFilter(event.target.value)}><option value="all">All bills</option><option value="paid">Paid bills</option><option value="pending">Pending bills</option></select></div><div className="phb-table-scroll"><table className="phb-table"><thead><tr><th>Patient & Invoice</th><th data-column-kind="center">Date</th><th>Payment Status</th><th data-column-kind="center">Total Amount</th><th data-column-kind="center" style={{ textAlign: "center" }}>Actions</th></tr></thead><tbody>{loading && !bills.length ? <tr><td colSpan={5}>Loading saved bills...</td></tr> : !filteredBills.length ? <tr><td colSpan={5}>No pharmacy bills found.</td></tr> : pageRows.map((bill, index) => <React.Fragment key={idOf(bill) || index}><tr className={selected && String(idOf(selected)) === String(idOf(bill)) ? "phb-history-owner" : ""}><td><strong>{field(bill, "patientName") || "—"}</strong><small>#{invoiceOf(bill)}</small></td><td>{String(field(bill, "createdAt", "billDate", "invoiceDate") || "—").slice(0, 10)}</td><td><span className={`phb-status ${isPaid(bill) ? "is-paid" : paidAmountOf(bill) > 0 || statusOf(bill).toLowerCase() === "partially paid" ? "is-partial" : ""}`}>{statusOf(bill)}</span></td><td><strong>{money(amountOf(bill))}</strong>{!isPaid(bill) && paidAmountOf(bill) > 0 && <><small style={{ display: "block", color: "#0f766e" }}>Paid: {money(paidAmountOf(bill))}</small><small style={{ display: "block", color: "#b45309" }}>Due: {money(outstandingAmountOf(bill))}</small></>}</td><td><div className="phb-ledger-actions">{!isPaid(bill) && <button type="button" className="phb-button phb-button-light" disabled={busy || !idOf(bill) || String(idOf(bill)) === paymentReviewBlockedId} onClick={() => run(() => openManualPayment(bill))}><CreditCard size={16} />Record payment</button>}{!isPaid(bill) && cashfreeActive && <button type="button" className="phb-button phb-button-primary" disabled={busy || !idOf(bill) || String(idOf(bill)) === paymentReviewBlockedId} onClick={() => run(() => openCashfreeCheckout(bill))}><CreditCard size={16} />{paidAmountOf(bill) > 0 ? "Pay Balance (Cashfree)" : "Pay with Cashfree"}</button>}<button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => run(() => view(bill))}><Eye size={16} />View Bill</button><button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => printBill(bill)}><Printer size={16} />Print Bill</button><button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => run(async () => { await view(bill); const result = await pharmacyRequest(API_ENDPOINTS.billing.paymentHistory, { params: { billId: idOf(bill) } }); const list = collection(result, ["payments", "transactions", "paymentTransactions"]); if (!list) throw new Error("Unexpected payment history response."); setPayments(list); })}><History size={16} />Payment history</button></div></td></tr>{payments !== null && String(idOf(selected)) === String(idOf(bill)) && <tr className="phb-history-expansion"><td colSpan={5}><div className="phb-history phb-row-history"><header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "12px" }}><h4 style={{ margin: 0 }}>Payment Transactions</h4><button type="button" className="phb-icon-button" aria-label="Close payment history" title="Close payment history" disabled={busy} onClick={() => { setPayments(null); setSelected(null); }}><X size={18} /></button></header>{payments.length ? payments.map((payment, index) => <div key={index}><span>{field(payment, "paymentMethod", "method") || "Payment"}</span><strong>{money(field(payment, "amount", "paidAmount", "paymentAmount"))}</strong><span>{field(payment, "paymentDate", "paidDate", "createdAt")}</span><span>{field(payment, "transactionId", "referenceNumber", "reference") || "-"}</span></div>) : <p>No payment transactions recorded.</p>}</div></td></tr>}{selected && payments === null && String(idOf(selected)) === String(idOf(bill)) && <tr className="phb-bill-expansion"><td colSpan={5}><section className="phb-panel phb-saved-detail"><header className="phb-panel-title"><span><ReceiptText size={20} />Invoice {invoiceOf(selected)}</span><button className="phb-icon-button" aria-label="Close bill details" disabled={busy} onClick={() => setSelected(null)}><X size={18} /></button></header><div className="phb-invoice-summary"><div><small>Patient</small><strong>{field(selected, "patientName") || "—"}</strong></div><div><small>Saved total</small><strong>{money(amountOf(selected))}</strong></div><div><small>Paid / Balance due</small><strong>{money(paidAmountOf(selected))} / {money(outstandingAmountOf(selected))}</strong></div><span className={`phb-status ${isPaid(selected) ? "is-paid" : paidAmountOf(selected) > 0 || statusOf(selected).toLowerCase() === "partially paid" ? "is-partial" : ""}`}>{statusOf(selected)}</span></div>{selectedLines.length > 0 && <div className="phb-table-scroll"><table className="phb-table"><thead><tr><th>Medicine</th><th data-column-kind="number">Quantity</th><th data-column-kind="number">Unit price</th><th data-column-kind="number">Amount</th></tr></thead><tbody>{selectedLines.map((row, index) => <tr key={index}><td>{lineName(row)}</td><td>{field(row, "quantity", "dispensedQuantity", "prescribedQuantity")}</td><td>{money(field(row, "unitPrice", "sellingPrice", "price"))}</td><td>{money(field(row, "totalAmount", "amount", "lineTotal"))}</td></tr>)}</tbody></table></div>}<div className="phb-detail-actions"><button className="phb-button phb-button-light" disabled={busy} onClick={() => run(() => view(selected))}><RefreshCw size={16} />Refresh status</button>{!isPaid(selected) && <button type="button" className="phb-button phb-button-light" disabled={busy || number(amountOf(selected)) === null || String(idOf(selected)) === paymentReviewBlockedId} onClick={() => run(() => openManualPayment(selected))}><CreditCard size={17} />Collect manual payment</button>}{!isPaid(selected) && cashfreeActive && <button type="button" className="phb-button phb-button-primary" disabled={busy || number(amountOf(selected)) === null || String(idOf(selected)) === paymentReviewBlockedId} onClick={() => run(() => openCashfreeCheckout(selected))}><CreditCard size={17} />Pay balance via Cashfree</button>}{isPaid(selected) && <span className="phb-status is-paid">Paid</span>}</div></section></td></tr>}</React.Fragment>)}</tbody></table></div></section>
 
   </section>;
 
