@@ -47,6 +47,32 @@
   background-color: #f4f6f8 !important;
 }
 
+html:has(.dr-layout),
+body:has(.dr-layout),
+.dr-layout,
+.dr-sidebar,
+.dr-nav,
+.dr-layout-content {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+}
+
+html:has(.dr-layout),
+body:has(.dr-layout) {
+  overflow: hidden !important;
+}
+
+html:has(.dr-layout)::-webkit-scrollbar,
+body:has(.dr-layout)::-webkit-scrollbar,
+.dr-layout::-webkit-scrollbar,
+.dr-sidebar::-webkit-scrollbar,
+.dr-nav::-webkit-scrollbar,
+.dr-layout-content::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
 /* Collapsed sidebar – keep a compact icon rail on desktop */
 .dr-layout--collapsed .dr-sidebar {
   width: 144px;

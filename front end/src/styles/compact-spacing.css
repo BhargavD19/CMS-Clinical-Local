@@ -2286,6 +2286,25 @@ html body :is(.topbar, .dr-topbar, .rc-topbar, .pharmacy-topbar, .pp-topbar) {
   gap: 12px !important;
 }
 
+html body :is(.topbar, .dr-topbar, .rc-topbar, .pp-topbar) {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--theme-primary-soft) 74%, #ffffff) 0%,
+    #ffffff 100%
+  ) !important;
+}
+
+html body .lab-shell .lab-topbar {
+  background: linear-gradient(
+    180deg,
+    var(--theme-primary-soft) 0%,
+    #f8fafc 25%,
+    var(--theme-primary-soft) 50%,
+    #fffbeb 75%,
+    #fff1f2 100%
+  ) !important;
+}
+
 html body :is(.topbar-search-box, .dr-topbar-search, .rc-topbar .rc-search, .pharmacy-topbar-search, .pp-topbar-search) {
   height: 38px !important;
   min-height: 38px !important;
