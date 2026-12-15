@@ -6,6 +6,7 @@ using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Services;
@@ -22,6 +23,7 @@ public sealed class HospitalPaymentRecoveryService
     private readonly ILogger<HospitalPaymentRecoveryService> _logger;
 
     private readonly IConfiguration _configuration;
+    private readonly IHostEnvironment? _environment;
     private readonly int _maxAttempts;
     private readonly int _initialRetryDelayMinutes;
 
@@ -29,12 +31,14 @@ public sealed class HospitalPaymentRecoveryService
         AppDbContext db,
         HospitalPaymentRecoveryLockService lockService,
         IConfiguration configuration,
-        ILogger<HospitalPaymentRecoveryService> logger)
+        ILogger<HospitalPaymentRecoveryService> logger,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _lockService = lockService;
         _logger = logger;
         _configuration = configuration;
+        _environment = environment;
 
         _maxAttempts = Math.Clamp(
             configuration.GetValue<int?>(
@@ -426,20 +430,8 @@ public sealed class HospitalPaymentRecoveryService
             nextRetry);
     }
 
-    private bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode)) return false;
-        var sandboxServer = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var sandboxDatabase = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(sandboxServer);
-        var hasDatabase = !string.IsNullOrWhiteSpace(sandboxDatabase);
-        if (hasServer != hasDatabase) return false;
-        if (!hasServer) return mode == PaymentModePolicy.LiveMode;
-        if (mode != PaymentModePolicy.TestMode) return false;
-        var connection = _db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, sandboxServer, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, sandboxDatabase, StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);
 
     // Read-only confirmation: the shared allocator remains the financial writer.
     private async Task<bool> HasConfirmedAllocationAsync(

@@ -17,6 +17,7 @@ using AuthDemo.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 
 namespace AuthDemo.Controllers;
 
@@ -42,47 +43,43 @@ public class CmsSubscriptionCashfreeController : ControllerBase
     private readonly ILogger<CmsSubscriptionCashfreeController> _logger;
     private readonly IConfiguration _configuration;
     private readonly IServiceScopeFactory? _scopeFactory;
+    private readonly IHostEnvironment? _environment;
 
     public CmsSubscriptionCashfreeController(
         AppDbContext db,
         CmsSubscriptionCashfreeService gateway,
         ILogger<CmsSubscriptionCashfreeController> logger,
-        IConfiguration configuration, IServiceScopeFactory? scopeFactory = null)
+        IConfiguration configuration, IServiceScopeFactory? scopeFactory = null,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
         _logger = logger;
         _configuration = configuration;
         _scopeFactory = scopeFactory;
+        _environment = environment;
     }
 
-    private bool IsFinancialEnvironmentAllowed([NotNullWhen(true)] string? mode)
+    private bool IsFinancialEnvironmentAllowed([NotNullWhen(true)] string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);
+
+    private void AuditLiveSubscriptionAction(User admin, string action, string details)
     {
-        if (!PaymentModePolicy.IsValidMode(mode))
-            return false;
-
-        var sandboxServer = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var sandboxDatabase = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(sandboxServer);
-        var hasDatabase = !string.IsNullOrWhiteSpace(sandboxDatabase);
-
-        // A partial declaration is a configuration error for either mode.
-        if (hasServer != hasDatabase)
-            return false;
-
-        if (!hasServer)
-            return mode == PaymentModePolicy.LiveMode;
-
-        // A sandbox deployment must not allocate Live payments even if its
-        // configured connection was accidentally changed.
-        if (mode != PaymentModePolicy.TestMode)
-            return false;
-
-        var connection = _db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, sandboxServer,
-                   StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, sandboxDatabase,
-                   StringComparison.OrdinalIgnoreCase);
+        var now = DateTime.UtcNow;
+        _db.AuditLogs.Add(new AuditLog
+        {
+            UserId = admin.Id,
+            UserName = admin.Name ?? admin.Email ?? "Admin",
+            Role = "Admin",
+            ClinicId = admin.HospitalId,
+            Action = action,
+            SystemAction = details,
+            IsLoginActivity = false,
+            IpAddress = HttpContext?.Connection.RemoteIpAddress?.ToString(),
+            Browser = Request?.Headers.UserAgent.ToString(),
+            Timestamp = now,
+            LoginTime = now
+        });
     }
 
     // Best-effort dashboard delivery only after the financial commit.
@@ -389,6 +386,9 @@ public class CmsSubscriptionCashfreeController : ControllerBase
         current.PaymentFailureReason = null;
         current.CfOrderId = cfId;
         current.PaymentSessionId = session;
+        if (mode == PaymentModePolicy.LiveMode)
+            AuditLiveSubscriptionAction(admin, "Live CMS Subscription Order Created",
+                $"PurchaseId={purchaseId}; OrderId={orderId}; Amount={current.Amount:F2}; CredentialId={credentialId}");
         await _db.SaveChangesAsync();
         await saveTx.CommitAsync();
         return Ok(new
@@ -622,6 +622,9 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             {
                 // Persist captured payment evidence even when entitlement creation is blocked.
                 // The purchase remains unresolved; never request a second payment.
+                if (mode == PaymentModePolicy.LiveMode)
+                    AuditLiveSubscriptionAction(admin, "Live CMS Subscription Payment Verified",
+                        $"PurchaseId={locked.Id}; PaymentId={paymentId}; Amount={locked.Amount:F2}; Activated=false");
                 await _db.SaveChangesAsync();
                 await tx.CommitAsync();
                 await PublishSubscriptionPaymentAsync(locked.Id);
@@ -636,6 +639,10 @@ public class CmsSubscriptionCashfreeController : ControllerBase
                 });
             }
         }
+
+        if (mode == PaymentModePolicy.LiveMode)
+            AuditLiveSubscriptionAction(admin, "Live CMS Subscription Payment Verified",
+                $"PurchaseId={locked.Id}; PaymentId={paymentId}; Amount={locked.Amount:F2}; Activated={locked.ActivatedAt.HasValue}");
 
         await _db.SaveChangesAsync();
         await tx.CommitAsync();

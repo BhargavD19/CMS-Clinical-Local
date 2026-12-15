@@ -2010,12 +2010,14 @@ public class AppDbContext
                 table.HasCheckConstraint("CK_CashfreeCredentials_Owner",
                     "([MerchantType] = 'CMS' AND [HospitalId] IS NULL) OR " +
                     "([MerchantType] = 'Hospital' AND [HospitalId] IS NOT NULL AND [HospitalId] > 0)");
+                table.HasCheckConstraint("CK_CashfreeCredentials_Provider", "[Provider] = 'Cashfree'");
                 table.HasCheckConstraint("CK_CashfreeCredentials_Mode", "[Mode] IN ('Test', 'Live')");
                 table.HasCheckConstraint("CK_CashfreeCredentials_Version", "[Version] > 0");
                 table.HasCheckConstraint("CK_CashfreeCredentials_Active",
                     "[IsActive] = 0 OR ([IsVerified] = 1 AND [RetiredAt] IS NULL)");
             });
             entity.HasKey(x => x.Id);
+            entity.Property(x => x.Provider).HasMaxLength(30).IsRequired().HasDefaultValue("Cashfree");
             entity.Property(x => x.MerchantType).HasMaxLength(20).IsRequired();
             entity.Property(x => x.Mode).HasMaxLength(20).IsRequired();
             entity.Property(x => x.EncryptedAppId).IsRequired();
@@ -2023,16 +2025,16 @@ public class AppDbContext
             entity.Property(x => x.VerificationMessage).HasMaxLength(500);
             entity.HasOne<Hospital>().WithMany()
                 .HasForeignKey(x => x.HospitalId).OnDelete(DeleteBehavior.Restrict);
-            entity.HasIndex(x => new { x.MerchantType, x.Mode, x.Version })
+            entity.HasIndex(x => new { x.MerchantType, x.Provider, x.Mode, x.Version })
                 .IsUnique().HasFilter("[MerchantType] = 'CMS'")
                 .HasDatabaseName("UX_CashfreeCredentials_CmsVersion");
-            entity.HasIndex(x => new { x.HospitalId, x.Mode, x.Version })
+            entity.HasIndex(x => new { x.HospitalId, x.Provider, x.Mode, x.Version })
                 .IsUnique().HasFilter("[MerchantType] = 'Hospital'")
                 .HasDatabaseName("UX_CashfreeCredentials_HospitalVersion");
-            entity.HasIndex(x => new { x.MerchantType, x.Mode })
+            entity.HasIndex(x => new { x.MerchantType, x.Provider, x.Mode })
                 .IsUnique().HasFilter("[MerchantType] = 'CMS' AND [IsActive] = 1")
                 .HasDatabaseName("UX_CashfreeCredentials_CmsActive");
-            entity.HasIndex(x => new { x.HospitalId, x.Mode })
+            entity.HasIndex(x => new { x.HospitalId, x.Provider, x.Mode })
                 .IsUnique().HasFilter("[MerchantType] = 'Hospital' AND [IsActive] = 1")
                 .HasDatabaseName("UX_CashfreeCredentials_HospitalActive");
         });

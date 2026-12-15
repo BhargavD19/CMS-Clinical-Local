@@ -9,6 +9,7 @@ using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Services;
@@ -38,6 +39,7 @@ public sealed class HospitalPaymentAllocationService
     private readonly IServiceScopeFactory? _scopeFactory;
     private readonly IConfiguration? _configuration;
     private readonly ILogger<HospitalPaymentAllocationService>? _logger;
+    private readonly IHostEnvironment? _environment;
 
     // =====================================================
     // PAYMENTS - DEPENDENCY INJECTION
@@ -48,13 +50,15 @@ public sealed class HospitalPaymentAllocationService
         HospitalCashfreeGatewayService gateway,
         IServiceScopeFactory? scopeFactory = null,
         ILogger<HospitalPaymentAllocationService>? logger = null,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
         _scopeFactory = scopeFactory;
         _logger = logger;
         _configuration = configuration;
+        _environment = environment;
     }
 
     // =====================================================
@@ -1034,34 +1038,8 @@ public sealed class HospitalPaymentAllocationService
     // Set both values only on a dedicated sandbox deployment. Live deployments
     // must omit them. Database names are arbitrary; CMSDB is valid for testing.
     // Separate database permissions and test-only data remain mandatory.
-    public bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode))
-            return false;
-
-        var sandboxServer = _configuration?["Payments:SandboxIsolation:Server"]?.Trim();
-        var sandboxDatabase = _configuration?["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(sandboxServer);
-        var hasDatabase = !string.IsNullOrWhiteSpace(sandboxDatabase);
-
-        // A partial declaration is a configuration error for either mode.
-        if (hasServer != hasDatabase)
-            return false;
-
-        if (!hasServer)
-            return mode == PaymentModePolicy.LiveMode;
-
-        // A sandbox deployment must not allocate Live payments even if its
-        // configured connection was accidentally changed.
-        if (mode != PaymentModePolicy.TestMode)
-            return false;
-
-        var connection = _db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, sandboxServer,
-                   StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, sandboxDatabase,
-                   StringComparison.OrdinalIgnoreCase);
-    }
+    public bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);
 
     private static void CompleteAppointmentAttempt(
         PatientAppointmentPayment attempt, long transactionId,

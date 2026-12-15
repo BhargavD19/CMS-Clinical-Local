@@ -545,7 +545,9 @@ export const PAYMENT_API_CONTRACTS = {
       "isEnabled",
       "credentialReference",
       "appId",
-      "secretKey"
+      "secretKey",
+      "saveCredentialsOnly",
+      "confirmLiveMode"
     ],
     "required": [
       "merchantName",
@@ -866,7 +868,9 @@ export const PAYMENT_API_CONTRACTS = {
       "isEnabled",
       "credentialReference",
       "appId",
-      "secretKey"
+      "secretKey",
+      "saveCredentialsOnly",
+      "confirmLiveMode"
     ],
     "required": [
       "merchantName",

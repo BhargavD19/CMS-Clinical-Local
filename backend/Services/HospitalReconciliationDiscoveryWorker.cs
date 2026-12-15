@@ -28,6 +28,7 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
     private readonly IServiceScopeFactory _scopes;
     private readonly IConfiguration _config;
     private readonly ILogger<HospitalReconciliationDiscoveryWorker> _logger;
+    private readonly IHostEnvironment? _environment;
 
     private sealed record Candidate(int HospitalId, string Source, long SourceId,
         string PaymentId, DateTime CreatedAtUtc, string Mode);
@@ -38,11 +39,13 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
     public HospitalReconciliationDiscoveryWorker(
         IServiceScopeFactory scopes,
         IConfiguration config,
-        ILogger<HospitalReconciliationDiscoveryWorker> logger)
+        ILogger<HospitalReconciliationDiscoveryWorker> logger,
+        IHostEnvironment? environment = null)
     {
         _scopes = scopes;
         _config = config;
         _logger = logger;
+        _environment = environment;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -89,20 +92,15 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
         }
     }
 
-    // Resolve the allowed environment from the actual database connection.
-    // A partially configured or mismatched sandbox target must fail closed.
-    private string? AllowedMode(AppDbContext db)
+    private bool IsModeAllowed(AppDbContext db, string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_config, db, mode, _environment);
+
+    private string[] AllowedModes(AppDbContext db)
     {
-        var server = _config["Payments:SandboxIsolation:Server"]?.Trim();
-        var database = _config["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(server);
-        var hasDatabase = !string.IsNullOrWhiteSpace(database);
-        if (hasServer != hasDatabase) return null;
-        if (!hasServer) return "Live";
-        var connection = db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, server, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, database, StringComparison.OrdinalIgnoreCase)
-            ? "Test" : null;
+        var modes = new List<string>(2);
+        if (IsModeAllowed(db, PaymentModePolicy.TestMode)) modes.Add(PaymentModePolicy.TestMode);
+        if (IsModeAllowed(db, PaymentModePolicy.LiveMode)) modes.Add(PaymentModePolicy.LiveMode);
+        return modes.ToArray();
     }
 
     private static string? ReadId(JsonElement source, string name)
@@ -127,7 +125,7 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
         _config.GetValue<bool>("HospitalReconciliationWorker:PaymentLinkRecoveryEnabled");
 
     private async Task DiscoverLinksAsync(AppDbContext db, DateTime cutoff,
-        int limit, string allowedMode, CancellationToken ct)
+        int limit, string[] allowedModes, CancellationToken ct)
     {
         if (!_config.GetValue<bool>("HospitalReconciliationWorker:PaymentLinkRecoveryEnabled"))
             return;
@@ -137,7 +135,7 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
             x.Provider == "Cashfree" && x.CashfreeCredentialId > 0 &&
             x.GatewayLinkId != null && x.GatewayLinkId != "" &&
             x.Amount > 0m && x.Currency == "INR" &&
-            x.Mode == allowedMode &&
+            allowedModes.Contains(x.Mode) &&
             !x.RequiresManualReview &&
             (x.Status == "Creating" || x.Status == "Active" ||
              x.Status == "Expired" || x.Status == "Failed"));
@@ -156,7 +154,7 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
             if (!_config.GetValue<bool>("HospitalReconciliationWorker:Enabled") ||
                 !_config.GetValue<bool>("HospitalReconciliationWorker:PaymentLinkRecoveryEnabled")) break;
             _linkDiscoveryCursor = link.Id;
-            if (AllowedMode(db) != link.Mode) break;
+            if (!IsModeAllowed(db, link.Mode)) break;
             try
             {
                 await using var itemScope = _scopes.CreateAsyncScope();
@@ -168,7 +166,7 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
                     link.CashfreeCredentialId!.Value, lookup.Token);
                 if (verified == null)
                 {
-                    if (link.ExpiresAtUtc <= DateTime.UtcNow && LinkAllocationEnabled() && AllowedMode(db) == link.Mode)
+                    if (link.ExpiresAtUtc <= DateTime.UtcNow && LinkAllocationEnabled() && IsModeAllowed(db, link.Mode))
                     {
                         var expiryService = itemScope.ServiceProvider.GetRequiredService<HospitalPaymentLinkService>();
                         using var expiryTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -196,7 +194,7 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
                     _logger.LogWarning("Conflicting hosted link payment mapping. LinkId={LinkId}", link.Id);
                     continue;
                 }
-                if (!LinkAllocationEnabled() || AllowedMode(db) != link.Mode)
+                if (!LinkAllocationEnabled() || !IsModeAllowed(db, link.Mode))
                 {
                     _logger.LogInformation("Verified hosted link found in discovery-only mode. LinkId={LinkId}", link.Id);
                     continue;
@@ -259,8 +257,8 @@ SELECT @result;";
 
             if (!_config.GetValue<bool>("HospitalReconciliationWorker:Enabled")) return;
 
-            var allowedMode = AllowedMode(db);
-            if (allowedMode == null)
+            var allowedModes = AllowedModes(db);
+            if (allowedModes.Length == 0)
             {
                 _logger.LogWarning("Hospital reconciliation skipped: sandbox database configuration is incomplete or mismatched.");
                 return;
@@ -273,18 +271,14 @@ SELECT @result;";
             var limit = Math.Clamp(
                 _config.GetValue("HospitalReconciliationWorker:BatchSize", 10), 1, 25);
 
-            // Link-owned orders must be finalized by the link service, not the
-            // independent order scanner. Run a separate bounded link batch.
-            await DiscoverLinksAsync(db, cutoff, limit, allowedMode, ct);
+            await DiscoverLinksAsync(db, cutoff, limit, allowedModes, ct);
 
-            // Round-robin scanning avoids permanently starving newer orders behind
-            // old unpaid orders. The cursor is local to this worker; restarts rescan.
             var eligible = db.HospitalPaymentOrders.AsNoTracking()
                 .Where(x => x.CreatedAt <= cutoff && x.CashfreeCredentialId > 0 &&
                     x.GatewayOrderId != null && x.GatewayOrderId != "" &&
                     x.Currency == "INR" && x.Amount > 0m &&
                     !db.HospitalPaymentLinks.Any(link => link.HospitalPaymentOrderId == x.Id) &&
-                    x.Mode == allowedMode &&
+                    allowedModes.Contains(x.Mode) &&
                     (x.Status == "Creating" || x.Status == "Pending" ||
                      x.Status == "QrInitiating" || x.Status == "QrIssued" ||
                      x.Status == "Expired" || x.Status == "Failed"));
@@ -303,7 +297,7 @@ SELECT @result;";
                 ct.ThrowIfCancellationRequested();
                 if (!_config.GetValue<bool>("HospitalReconciliationWorker:Enabled")) break;
                 _discoveryCursor = order.Id;
-                if (AllowedMode(db) != order.Mode) break;
+                if (!IsModeAllowed(db, order.Mode)) break;
                 try
                 {
                     await using var gatewayScope = _scopes.CreateAsyncScope();
@@ -389,14 +383,14 @@ SELECT @result;";
             var automatic = _config.GetValue<bool>(
                 "HospitalPaymentRecovery:AutomaticAllocationEnabled");
             var now = DateTime.UtcNow;
-            foreach (var group in selected.GroupBy(x => x.HospitalId))
+            foreach (var group in selected.GroupBy(x => new { x.HospitalId, x.Mode }))
             {
                 db.AuditLogs.Add(new AuditLog
                 {
                     UserId = 0,
                     UserName = "System",
                     Role = "System",
-                    ClinicId = group.Key,
+                    ClinicId = group.Key.HospitalId,
                     Action = "HospitalReconciliationDiscovery",
                     Timestamp = now,
                     LoginTime = now,
@@ -404,7 +398,7 @@ SELECT @result;";
                         $"orderCandidates={group.Count(x => x.Source == "Order")}; " +
                         $"qrCandidates={group.Count(x => x.Source == "Qr")}; " +
                         $"minimumAgeMinutes={minimumAge}; " +
-                        $"mode={allowedMode}; automaticAllocationEnabled={automatic}; " +
+                        $"mode={group.Key.Mode}; automaticAllocationEnabled={automatic}; " +
                         $"ambiguousPaymentIds={group.Count(x => duplicates.Contains(x.PaymentId))}"
                 });
             }
@@ -420,7 +414,7 @@ SELECT @result;";
                     ct.ThrowIfCancellationRequested();
                     if (!_config.GetValue<bool>("HospitalReconciliationWorker:Enabled") ||
                         !_config.GetValue<bool>("HospitalPaymentRecovery:AutomaticAllocationEnabled")) break;
-                    if (AllowedMode(db) != candidate.Mode) break;
+                    if (!IsModeAllowed(db, candidate.Mode)) break;
                     if (duplicates.Contains(candidate.PaymentId))
                     {
                         _logger.LogError(
@@ -489,7 +483,7 @@ EXEC sp_releaseapplock
         // Separate from discovery lease; stale attempts always require review.
         await using var staleScope = _scopes.CreateAsyncScope();
         var staleDb = staleScope.ServiceProvider.GetRequiredService<AppDbContext>();
-        if (AllowedMode(staleDb) == null || !_config.GetValue<bool>("HospitalReconciliationWorker:Enabled")) return;
+        if (AllowedModes(staleDb).Length == 0 || !_config.GetValue<bool>("HospitalReconciliationWorker:Enabled")) return;
         var recovery = staleScope.ServiceProvider
             .GetRequiredService<HospitalPaymentRecoveryService>();
         var staleMinutes = Math.Clamp(

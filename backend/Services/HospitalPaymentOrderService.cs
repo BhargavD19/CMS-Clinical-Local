@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 
 namespace AuthDemo.Services;
 
@@ -28,17 +29,20 @@ public sealed class HospitalPaymentOrderService
     private readonly HospitalCashfreeGatewayService _gateway;
     private readonly ILogger<HospitalPaymentOrderService> _logger;
     private readonly IConfiguration? _configuration;
+    private readonly IHostEnvironment? _environment;
 
     public HospitalPaymentOrderService(
         AppDbContext db,
         HospitalCashfreeGatewayService gateway,
         ILogger<HospitalPaymentOrderService> logger,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
         _logger = logger;
         _configuration = configuration;
+        _environment = environment;
     }
 
     public Task<IActionResult> CreateAsync(
@@ -400,12 +404,20 @@ public sealed class HospitalPaymentOrderService
             }
 
             var credential = await _db.CashfreeMerchantCredentials.AsNoTracking()
-                .SingleOrDefaultAsync(x => x.MerchantType == "Hospital" &&
+                .SingleOrDefaultAsync(x => x.Provider == CashfreeMerchantCredential.ProviderCashfree &&
+                    x.MerchantType == CashfreeMerchantCredential.MerchantTypeHospital &&
                     x.HospitalId == hospitalId && x.Mode == merchant.Mode &&
                     x.IsActive && x.IsVerified && x.RetiredAt == null, ct);
             if (credential == null || !credential.HasStoredCredentials() ||
                 !PaymentModePolicy.IsModeAllowed(merchant.Mode, credential.Mode) || !credential.CanUseForNewPayments("Hospital", hospitalId, merchant.Mode))
                 return new ConflictObjectResult(new { message = "Verified Cashfree credentials are required." });
+
+            if (await _db.CashfreeMerchantCredentials.AsNoTracking().AnyAsync(x =>
+                    x.Provider == CashfreeMerchantCredential.ProviderCashfree &&
+                    x.MerchantType == CashfreeMerchantCredential.MerchantTypeHospital &&
+                    x.HospitalId == hospitalId && x.Mode == merchant.Mode &&
+                    x.RetiredAt == null && x.Version > credential.Version, ct))
+                return new ConflictObjectResult(new { message = "A newer Cashfree credential is awaiting verification." });
 
             var (balance, balanceError) = await CalculateInvoiceBalanceAsync(hospitalId, bill, ct);
             if (balanceError != null)
@@ -887,34 +899,8 @@ public sealed class HospitalPaymentOrderService
         return match;
     }
 
-    private bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode))
-            return false;
-
-        var sandboxServer = _configuration?["Payments:SandboxIsolation:Server"]?.Trim();
-        var sandboxDatabase = _configuration?["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(sandboxServer);
-        var hasDatabase = !string.IsNullOrWhiteSpace(sandboxDatabase);
-
-        // A partial declaration is a configuration error for either mode.
-        if (hasServer != hasDatabase)
-            return false;
-
-        if (!hasServer)
-            return mode == PaymentModePolicy.LiveMode;
-
-        // A sandbox deployment must not allocate Live payments even if its
-        // configured connection was accidentally changed.
-        if (mode != PaymentModePolicy.TestMode)
-            return false;
-
-        var connection = _db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, sandboxServer,
-                   StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, sandboxDatabase,
-                   StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);
 
     private sealed record InvoiceBalanceSummary(
         decimal AlreadyPaid,

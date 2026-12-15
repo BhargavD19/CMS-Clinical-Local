@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore;
 using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 
 namespace AuthDemo.Services;
 
@@ -18,11 +19,13 @@ public class NotificationService
 {
     private readonly IConfiguration _config;
     private readonly AppDbContext _context;
+    private readonly IHostEnvironment? _environment;
 
-    public NotificationService(IConfiguration config, AppDbContext context)
+    public NotificationService(IConfiguration config, AppDbContext context, IHostEnvironment? environment = null)
     {
         _config = config;
         _context = context;
+        _environment = environment;
     }
 
     // Existing email functionality, with resource disposal and basic configuration validation.
@@ -224,20 +227,6 @@ public class NotificationService
         await tx.CommitAsync(ct);
         return count;
     }
-    // Test notifications are permitted only in the explicitly isolated database.
-    // Live notifications are permitted only when neither isolation setting is present.
-    private bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode)) return false;
-        var server = _config["Payments:SandboxIsolation:Server"]?.Trim();
-        var database = _config["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(server);
-        var hasDatabase = !string.IsNullOrWhiteSpace(database);
-        if (hasServer != hasDatabase) return false;
-        if (!hasServer) return mode == PaymentModePolicy.LiveMode;
-        if (mode != PaymentModePolicy.TestMode) return false;
-        var connection = _context.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, server, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(connection.Database, database, StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_config, _context, mode, _environment);
 }

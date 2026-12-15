@@ -7,6 +7,7 @@ using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Services;
@@ -19,15 +20,18 @@ public sealed class CmsSettlementReconciliationService
     private readonly CashfreeSettlementGatewayService _gateway;
     private readonly IConfiguration _configuration;
     private readonly ILogger<CmsSettlementReconciliationService> _logger;
+    private readonly IHostEnvironment? _environment;
 
     public CmsSettlementReconciliationService(AppDbContext db,
         CashfreeSettlementGatewayService gateway, IConfiguration configuration,
-        ILogger<CmsSettlementReconciliationService> logger)
+        ILogger<CmsSettlementReconciliationService> logger,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
         _configuration = configuration;
         _logger = logger;
+        _environment = environment;
     }
 
     public sealed record Result(string Status, string Message, object? Data = null);
@@ -37,12 +41,10 @@ public sealed class CmsSettlementReconciliationService
         _configuration.GetValue<bool>("Payments:SettlementSync:CashfreeSummaryVerified") &&
         _configuration.GetValue<bool>("Payments:CmsSettlementReconciliation:CashfreeEvidenceVerified");
 
-    // Actual bank settlement previews are Live-only. Sandbox isolation is
-    // configured by the operator using the same settings as payment allocation.
+    // Actual bank settlement previews are Live-only.
     private bool IsLiveSettlementEnvironment(string? mode) =>
-        string.Equals(mode, "Live", StringComparison.Ordinal) &&
-        string.IsNullOrWhiteSpace(_configuration["Payments:SandboxIsolation:Server"]) &&
-        string.IsNullOrWhiteSpace(_configuration["Payments:SandboxIsolation:Database"]);
+        string.Equals(mode, PaymentModePolicy.LiveMode, StringComparison.Ordinal) &&
+        PaymentModePolicy.IsLiveSettlementEnvironmentAllowed(_configuration, _db, _environment);
 
     private static bool ValidMoney(decimal amount) =>
         amount >= 0m && decimal.Round(amount, 2) == amount;

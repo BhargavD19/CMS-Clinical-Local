@@ -15,6 +15,7 @@ using AuthDemo.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 
 namespace AuthDemo.Controllers;
 
@@ -27,47 +28,24 @@ public class SuperAdminPendingAdminController : ControllerBase
     private readonly IAuthService _authService;
     private readonly IConfiguration _configuration;
     private readonly ILogger<SuperAdminPendingAdminController> _logger;
+    private readonly IHostEnvironment? _environment;
 
     public SuperAdminPendingAdminController(
         AppDbContext context,
         IAuthService authService,
         IConfiguration configuration,
-        ILogger<SuperAdminPendingAdminController> logger)
+        ILogger<SuperAdminPendingAdminController> logger,
+        IHostEnvironment? environment = null)
     {
         _context = context;
         _authService = authService;
         _configuration = configuration;
         _logger = logger;
+        _environment = environment;
     }
 
-    private bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode))
-            return false;
-
-        var sandboxServer = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var sandboxDatabase = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(sandboxServer);
-        var hasDatabase = !string.IsNullOrWhiteSpace(sandboxDatabase);
-
-        // A partial declaration is a configuration error for either mode.
-        if (hasServer != hasDatabase)
-            return false;
-
-        if (!hasServer)
-            return mode == PaymentModePolicy.LiveMode;
-
-        // A sandbox deployment must not allocate Live payments even if its
-        // configured connection was accidentally changed.
-        if (mode != PaymentModePolicy.TestMode)
-            return false;
-
-        var connection = _context.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, sandboxServer,
-                   StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, sandboxDatabase,
-                   StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _context, mode, _environment);
 
     private static bool IsValidDuration(int months) => months is 1 or 3 or 6 or 12;
 

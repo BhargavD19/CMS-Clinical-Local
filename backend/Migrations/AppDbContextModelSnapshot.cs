@@ -501,6 +501,13 @@ namespace AuthDemo.Migrations
                         .HasMaxLength(20)
                         .HasColumnType("nvarchar(20)");
 
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)")
+                        .HasDefaultValue("Cashfree");
+
                     b.Property<DateTime?>("RetiredAt")
                         .HasColumnType("datetime2");
 
@@ -516,22 +523,22 @@ namespace AuthDemo.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("HospitalId", "Mode")
+                    b.HasIndex("HospitalId", "Provider", "Mode")
                         .IsUnique()
                         .HasDatabaseName("UX_CashfreeCredentials_HospitalActive")
                         .HasFilter("[MerchantType] = 'Hospital' AND [IsActive] = 1");
 
-                    b.HasIndex("MerchantType", "Mode")
+                    b.HasIndex("MerchantType", "Provider", "Mode")
                         .IsUnique()
                         .HasDatabaseName("UX_CashfreeCredentials_CmsActive")
                         .HasFilter("[MerchantType] = 'CMS' AND [IsActive] = 1");
 
-                    b.HasIndex("HospitalId", "Mode", "Version")
+                    b.HasIndex("HospitalId", "Provider", "Mode", "Version")
                         .IsUnique()
                         .HasDatabaseName("UX_CashfreeCredentials_HospitalVersion")
                         .HasFilter("[MerchantType] = 'Hospital'");
 
-                    b.HasIndex("MerchantType", "Mode", "Version")
+                    b.HasIndex("MerchantType", "Provider", "Mode", "Version")
                         .IsUnique()
                         .HasDatabaseName("UX_CashfreeCredentials_CmsVersion")
                         .HasFilter("[MerchantType] = 'CMS'");
@@ -543,6 +550,8 @@ namespace AuthDemo.Migrations
                             t.HasCheckConstraint("CK_CashfreeCredentials_Mode", "[Mode] IN ('Test', 'Live')");
 
                             t.HasCheckConstraint("CK_CashfreeCredentials_Owner", "([MerchantType] = 'CMS' AND [HospitalId] IS NULL) OR ([MerchantType] = 'Hospital' AND [HospitalId] IS NOT NULL AND [HospitalId] > 0)");
+
+                            t.HasCheckConstraint("CK_CashfreeCredentials_Provider", "[Provider] = 'Cashfree'");
 
                             t.HasCheckConstraint("CK_CashfreeCredentials_Version", "[Version] > 0");
                         });

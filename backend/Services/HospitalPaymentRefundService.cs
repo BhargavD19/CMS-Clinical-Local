@@ -9,6 +9,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using System.Globalization;
 
 namespace AuthDemo.Services;
@@ -37,6 +38,7 @@ public sealed class HospitalPaymentRefundService
     private readonly ILogger<HospitalPaymentRefundService> _logger;
     private readonly IServiceScopeFactory? _scopeFactory;
     private readonly IConfiguration? _configuration;
+    private readonly IHostEnvironment? _environment;
 
     public HospitalPaymentRefundService(
         AppDbContext db,
@@ -44,7 +46,8 @@ public sealed class HospitalPaymentRefundService
         HospitalRefundReconciliationService reconciliation,
         ILogger<HospitalPaymentRefundService> logger,
         IServiceScopeFactory? scopeFactory = null,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
@@ -52,6 +55,7 @@ public sealed class HospitalPaymentRefundService
         _logger = logger;
         _scopeFactory = scopeFactory;
         _configuration = configuration;
+        _environment = environment;
     }
 
     // =====================================================
@@ -971,20 +975,8 @@ public sealed class HospitalPaymentRefundService
     // Gateway identifiers may be JSON strings or numbers.
     // =====================================================
 
-    private bool IsFinancialEnvironmentAllowed(AppDbContext db, string? mode)
-    {
-        if (_configuration == null || mode is not ("Test" or "Live")) return false;
-        var server = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var database = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(server);
-        var hasDatabase = !string.IsNullOrWhiteSpace(database);
-        if (hasServer != hasDatabase) return false;
-        if (!hasServer) return mode == "Live";
-        if (mode != "Test") return false;
-        var connection = db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, server, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(connection.Database, database, StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(AppDbContext db, string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, db, mode, _environment);
 
     private static string? ReadGatewayValue(
         System.Text.Json.JsonElement response,

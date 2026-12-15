@@ -24,25 +24,25 @@ public sealed class CashfreeSettlementSyncBackgroundService : BackgroundService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IConfiguration _configuration;
     private readonly ILogger<CashfreeSettlementSyncBackgroundService> _logger;
+    private readonly IHostEnvironment? _environment;
 
     public CashfreeSettlementSyncBackgroundService(
         IServiceScopeFactory scopeFactory,
         IConfiguration configuration,
-        ILogger<CashfreeSettlementSyncBackgroundService> logger)
+        ILogger<CashfreeSettlementSyncBackgroundService> logger,
+        IHostEnvironment? environment = null)
     {
         _scopeFactory = scopeFactory;
         _configuration = configuration;
         _logger = logger;
+        _environment = environment;
     }
 
     private bool IsEnabled() => _configuration.GetValue<bool>("Payments:SettlementSync:Enabled") &&
         _configuration.GetValue<bool>("Payments:SettlementSync:CashfreeSummaryVerified");
 
-    // Actual payout summaries are Live-only. A configured sandbox deployment
-    // (including a partially configured one) must never import real settlements.
     private bool IsLiveSettlementEnvironment() =>
-        string.IsNullOrWhiteSpace(_configuration["Payments:SandboxIsolation:Server"]) &&
-        string.IsNullOrWhiteSpace(_configuration["Payments:SandboxIsolation:Database"]);
+        PaymentModePolicy.IsLiveSettlementEnvironmentAllowed(_configuration, null, _environment);
 
     private bool CanSyncLive() => IsEnabled() && IsLiveSettlementEnvironment();
 
