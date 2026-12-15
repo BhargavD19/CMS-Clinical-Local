@@ -306,10 +306,14 @@ public sealed class HospitalPaymentAllocationService
                 return false;
 
             // Conservatively require the stored merchant mapping to remain valid.
+            var pinnedMerchantAccount = appointmentAttempt.ProviderMerchantAccountId;
             if (!await _db.HospitalMerchantSettings.AsNoTracking().AnyAsync(x =>
                 x.HospitalId == hospitalId && x.Provider == Provider &&
                 x.Mode == order.Mode && x.IsCredentialVerified &&
-                x.ProviderMerchantAccountId == appointmentAttempt.ProviderMerchantAccountId,
+                (order.Mode != "Live" || x.KycStatus == "Approved") &&
+                (pinnedMerchantAccount == null
+                    ? (order.Mode == "Test" && x.ProviderMerchantAccountId == null)
+                    : x.ProviderMerchantAccountId == pinnedMerchantAccount),
                 cancellationToken))
                 return false;
 

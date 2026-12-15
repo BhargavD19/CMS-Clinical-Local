@@ -489,6 +489,7 @@ function Branches() {
     const isEditing = Boolean(branchId);
     if (isEditing ? !canEdit : !canCreate) {
       showError(`You do not have permission to ${isEditing ? "edit" : "create"} branches.`);
+      setSaving(false);
       return;
     }
 

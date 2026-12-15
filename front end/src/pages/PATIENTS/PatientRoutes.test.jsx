@@ -2,7 +2,8 @@ import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { PATIENT_PORTAL_OP_BILLS_KEY } from "../../utils/billingRevenue";
-import { findPatientBookingConflict, PatientBillsPage } from "./PatientRoutes";
+import { ToastProvider } from "../../components/ToastProvider";
+import { findPatientBookingConflict, PatientBillsPage, PatientBookingWizardPage } from "./PatientRoutes";
 
 describe("findPatientBookingConflict", () => {
   it("blocks a new booking when the patient already has an active appointment", () => {
@@ -125,5 +126,50 @@ describe("PatientBillsPage", () => {
     expect(JSON.parse(options.body)).toEqual({ amount: 500, paymentMode: 'UPI' });
     await waitFor(() => expect(screen.getByRole('button', { name: /^pay$/i })).toBeEnabled());
     expect(screen.getByText(/pending.*₹500/i)).toBeInTheDocument();
+  });
+});
+
+describe("PatientBookingWizardPage", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("displays resolved branch address from structured fields or clinicAddress fallback instead of Location details unavailable", async () => {
+    global.fetch = jest.fn(async (url) => {
+      if (String(url).includes("/patient-portal/branches")) {
+        return {
+          ok: true,
+          json: async () => [
+            {
+              branchId: 1,
+              branchName: "Main Branch",
+              address: null,
+              city: "Guntur",
+              state: "Andhra Pradesh",
+              postalCode: "522006",
+            },
+            {
+              branchId: 2,
+              branchName: "City Annex",
+              address: null,
+              clinicAddress: "1-12, Main Road, Vizianagaram",
+            },
+          ],
+        };
+      }
+      return { ok: true, json: async () => [] };
+    });
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <PatientBookingWizardPage patient={{ id: 3012, name: "Deepika Sai" }} visits={[]} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("Guntur, Andhra Pradesh, 522006")).toBeInTheDocument();
+    expect(screen.getByText("1-12, Main Road, Vizianagaram")).toBeInTheDocument();
+    expect(screen.queryByText("Location details unavailable")).not.toBeInTheDocument();
   });
 });

@@ -1919,7 +1919,7 @@ const validateMedicalVisitReason = (value = "") => {
   if (invalidWords.length) return "Reason for visit must contain body part, symptom, or disease only.";
   return "";
 };
-function PatientBookingWizardPage({ patient = null, visits = [], onRefresh }) {
+export function PatientBookingWizardPage({ patient = null, visits = [], onRefresh }) {
   const toast = useToast();
   const navigate = useNavigate();
   const [step, setStep] = useState(1);
@@ -2070,16 +2070,24 @@ function PatientBookingWizardPage({ patient = null, visits = [], onRefresh }) {
         const branchesRes = await fetch(branchesUrl, { headers }).catch(() => null);
         const branchesData = branchesRes?.ok ? await branchesRes.json().catch(() => null) : null;
         const branchList = parseApiList(branchesData);
-        setBranches(branchList.map((b) => ({
-          ...b,
-          id: b.branchId || b.id,
-          name: b.branchName || b.name || 'Branch',
-          branchName: b.branchName || b.name || 'Branch',
-          clinicName: b.clinicName || b.hospitalName || b.clinic?.name || b.hospital?.name || '',
-          hospitalName: b.hospitalName || b.clinicName || b.hospital?.name || b.clinic?.name || '',
-          address: b.address || '',
-          phone: b.phone || '',
-        })));
+        setBranches(branchList.map((b) => {
+          const fallbackParts = [b.city, b.district, b.state, b.country, b.postalCode]
+            .map((part) => String(part || '').trim())
+            .filter(Boolean);
+          const resolvedAddress = String(
+            b.address || b.Address || fallbackParts.join(', ') || b.clinicAddress || b.hospitalAddress || ''
+          ).trim();
+          return {
+            ...b,
+            id: b.branchId || b.id,
+            name: b.branchName || b.name || 'Branch',
+            branchName: b.branchName || b.name || 'Branch',
+            clinicName: b.clinicName || b.hospitalName || b.clinic?.name || b.hospital?.name || '',
+            hospitalName: b.hospitalName || b.clinicName || b.hospital?.name || b.clinic?.name || '',
+            address: resolvedAddress,
+            phone: b.phone || '',
+          };
+        }));
       } catch (err) {
         // Silently fail
       } finally {
