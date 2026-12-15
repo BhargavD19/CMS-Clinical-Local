@@ -294,7 +294,7 @@ function Onboarding({ cms, canEdit }) {
         <div className="payment-api-grid">
           <Field title="Review merchant"><select value={target} onChange={event => { setTarget(event.target.value); setConfirmed(false); }}><option value="hospital">Hospital</option><option value="cms">CMS Owner</option></select></Field>
           {target === 'hospital' && <RecordId title="Hospital ID" value={hospitalId} onChange={event => { setHospitalId(event.target.value); setConfirmed(false); }} />}
-          <Field title="Review result"><select value={review.status} onChange={event => { setReview(current => ({ ...current, status: event.target.value })); setConfirmed(false); }}><option>Approved</option><option>Rejected</option><option>Pending</option><option>ReviewRequired</option></select></Field>
+          <Field title="Review result"><select value={review.status} onChange={event => { setReview(current => ({ ...current, status: event.target.value })); setConfirmed(false); }}><option>Approved</option><option>Submitted</option><option>UnderReview</option><option>Rejected</option><option>NotStarted</option></select></Field>
           <Field title="Cashfree merchant account ID"><input value={review.providerMerchantAccountId} onChange={event => setReview(current => ({ ...current, providerMerchantAccountId: event.target.value }))} /></Field>
           <Field title="Review notes"><textarea value={review.notes} onChange={event => setReview(current => ({ ...current, notes: event.target.value }))} /></Field>
         </div>

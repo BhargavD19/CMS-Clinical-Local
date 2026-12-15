@@ -1034,7 +1034,7 @@ public sealed class HospitalPaymentAllocationService
     // Set both values only on a dedicated sandbox deployment. Live deployments
     // must omit them. Database names are arbitrary; CMSDB is valid for testing.
     // Separate database permissions and test-only data remain mandatory.
-    private bool IsFinancialEnvironmentAllowed(string? mode)
+    public bool IsFinancialEnvironmentAllowed(string? mode)
     {
         if (!PaymentModePolicy.IsValidMode(mode))
             return false;

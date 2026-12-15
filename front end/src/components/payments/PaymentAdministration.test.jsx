@@ -327,4 +327,27 @@ describe('PaymentAdministration (hospital merchant verification)', () => {
       globalThis.crypto.randomUUID = previousRandomUuid;
     }
   });
+
+  test('onboarding review status options match backend accepted statuses for Live KYC approval', async () => {
+    jest.spyOn(api, 'fetchCmsMerchantSettings').mockResolvedValueOnce({
+      exists: true,
+      provider: 'Cashfree',
+      merchantName: 'CMS Owner',
+      mode: 'Live',
+      isEnabled: false,
+      credentialConfigured: true,
+      isCredentialVerified: false,
+      kycStatus: 'NotStarted',
+    });
+
+    render(
+      <ToastProvider>
+        <PaymentAdministration scope="cms" canEdit initialSection="merchant" />
+      </ToastProvider>
+    );
+
+    const reviewSelect = await screen.findByLabelText('Review result');
+    const options = Array.from(reviewSelect.querySelectorAll('option')).map((option) => option.textContent);
+    expect(options).toEqual(['Approved', 'Submitted', 'UnderReview', 'Rejected', 'NotStarted']);
+  });
 });

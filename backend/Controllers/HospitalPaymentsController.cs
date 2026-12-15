@@ -499,6 +499,8 @@ public sealed class HospitalPaymentsController : ControllerBase
         [FromServices] HospitalPaymentWebhookService webhookService, CancellationToken ct)
     {
         if (mode is not ("Test" or "Live")) return BadRequest();
+        if (!_allocationService.IsFinancialEnvironmentAllowed(mode))
+            return StatusCode(503, new { received = false, message = "Webhook mode does not match the configured financial environment." });
         var timestamps = Request.Headers["x-webhook-timestamp"];
         var signatures = Request.Headers["x-webhook-signature"];
         if (timestamps.Count != 1 || signatures.Count != 1 ||
