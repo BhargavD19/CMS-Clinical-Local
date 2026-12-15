@@ -307,7 +307,7 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
       if (url.includes('/api/Billing/410/payment') && method === 'PATCH') {
         const body = JSON.parse(init.body);
         billState = { ...billState, paidAmount: 200, outstandingAmount: 400, status: 'PartiallyPaid', paymentMode: 'Cash' };
-        payments.unshift({ id: 701, billingId: 410, amount: 200, paymentMethod: 'Cash', referenceNumber: body.referenceNumber, status: 'Paid', createdAt: '2026-12-14T06:10:00Z' });
+        payments.unshift({ id: 701, billingId: 410, amount: 200, paymentMethod: 'Cash', referenceNumber: body.referenceNumber, status: 'Paid', createdAt: '2026-12-14T09:05:07.4589519' });
         return jsonResponse({ billId: 410, amount: 200, totalAmount: 600, paidAmount: 200, outstandingAmount: 400, status: 'PartiallyPaid', paymentMode: 'Cash', referenceNumber: body.referenceNumber });
       }
       if (url.includes('/api/Billing/410') && method === 'GET') {
@@ -363,6 +363,7 @@ describe('PharmacyBilling dynamic Cashfree checkout integration', () => {
     fireEvent.click(screen.getByRole('button', { name: /Payment history/i }));
     expect(await screen.findByText('Counter cash 200')).toBeInTheDocument();
     expect(screen.getByText('CF-RX-400')).toBeInTheDocument();
+    expect(screen.getByText('14/12/2026, 02:35:07 PM IST')).toBeInTheDocument();
   });
 
   test('shows dynamic Record payment and Pay with Cashfree card for an existing appointment invoice (BILL-4019) and updates dynamically after partial Cash collection', async () => {

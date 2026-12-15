@@ -20,7 +20,7 @@
 .phb-panel-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 20px; border-bottom: 1px solid #e5edf5; background: linear-gradient(110deg, var(--theme-primary-soft), var(--theme-primary-soft)); }
 .phb-panel-title > span { display: flex; align-items: center; gap: 10px; color: var(--theme-primary-dark); font-size: 15px; font-weight: 800; }
 .phb-panel-title > small { color: #64748b; font-size: 10px; font-weight: 600; }
-.phb-form { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; padding: 20px; }
+.phb-form { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; padding: 20px; align-items: start; }
 .phb-form label { display: grid; min-width: 0; gap: 8px; color: #475569; font-size: 12px; font-weight: 650; }
 .pharmacy-billing-page :is(select, input) { min-height: 40px; width: 100%; box-sizing: border-box; border: 1px solid #dbe4ef; border-radius: 8px; padding: 9px 11px; color: #17243b; background: var(--theme-primary-soft); font: inherit; font-size: 12px; }
 .pharmacy-billing-page :is(select, input):focus { outline: 2px solid var(--theme-primary-soft); outline-offset: 1px; border-color: var(--theme-primary-glow); }
@@ -158,10 +158,30 @@
 .phb-action-tile span { font-size: 14px; font-weight: 800; }
 .phb-action-tile small { font-size: 11px; color: #64748b; }
 .phb-action-tile--online { border-color: #0d9488; background: linear-gradient(135deg, #0d9488, #0f766e); color: #ffffff; }
+
+.phb-row-history > div:not(header) {
+  display: grid;
+  grid-template-columns: minmax(88px, 0.7fr) minmax(90px, 0.7fr) minmax(250px, 1.8fr) minmax(0, 2fr);
+  align-items: center;
+  gap: 12px 16px;
+}
+
+.phb-row-history > div:not(header) > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .phb-row-history > div:not(header) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+
 .phb-action-tile--online small { color: rgba(255, 255, 255, 0.88); }
 .phb-invoice-action-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding-top: 10px; border-top: 1px solid #e2e8f0; }
 .phb-link-btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 2px; border: 0; background: transparent; color: #334155; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
 .phb-link-btn:hover:not(:disabled) { color: var(--theme-primary-dark); }
+.phb-invoice-action-links { display: none; }
 .phb-ledger .phb-table th:nth-child(3),
 .phb-ledger .phb-table td:nth-child(3) { text-align: center; }
 .phb-ledger .phb-table th:nth-child(4),
