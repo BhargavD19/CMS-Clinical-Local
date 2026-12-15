@@ -522,7 +522,9 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
     await waitFor(() => {
       expect(screen.getByText('Amoxicillin 500mg')).toBeInTheDocument();
     });
-    expect(container.querySelector('.rc-service-total-row').textContent).toContain('450.00');
+    const serviceTotalRowText = container.querySelector('.rc-service-total-row').textContent;
+    expect(serviceTotalRowText).toContain('450.00');
+    expect(serviceTotalRowText).toContain('0.00');
 
     const paymentModeSelect = formSelects[1];
     fireEvent.change(paymentModeSelect, { target: { value: 'Cashfree' } });
@@ -820,6 +822,153 @@ describe('ReceptionBilling diagnostic GST-inclusive flow', () => {
     expect(await screen.findByText('PARTIALLY PAID')).toBeInTheDocument();
     expect(screen.getByText(/Paid:\s*₹400\.00/i)).toBeInTheDocument();
     expect(screen.getByText(/Due:\s*₹600\.00/i)).toBeInTheDocument();
+    window.history.pushState({}, '', '/');
+  });
+
+  test('computes mixed 0%/5% Pharmacy GST dynamically (₹234.53 + ₹0.36 = ₹234.89) without hardcoded 18% GST', async () => {
+    window.history.pushState({}, '', '/reception/billing?mode=pharmacy');
+    const savedBills = [];
+
+    global.fetch = jest.fn(async (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = (init.method || 'GET').toUpperCase();
+
+      if (url.includes('/api/Billing/appointments') && !url.includes('/prescription') && !url.includes('/dispensed-medicines')) {
+        return jsonResponse([
+          {
+            appointmentId: 3017,
+            id: 3017,
+            patientId: 2017,
+            patientName: 'Haripriya',
+            doctorId: 1,
+            doctorName: 'Doctor',
+            hospitalId: 1,
+            branchId: 1,
+            appointmentDate: new Date().toISOString().slice(0, 10),
+            status: 'Completed',
+          },
+        ]);
+      }
+      if (url.endsWith('/api/Appointment') || url.endsWith('/api/Patient')) return jsonResponse([]);
+      if (url.includes('/api/Billing/appointments/3017/dispensed-medicines')) {
+        return jsonResponse({
+          appointmentId: 3017,
+          subTotal: 234.53,
+          gstAmount: 0.36,
+          totalAmount: 234.89,
+          taxInclusive: false,
+          dispensedMedicines: [
+            { prescriptionItemId: 1, stockBatchId: 485, medicineName: 'Tab Zero', quantity: 2, unitPrice: 113.62, gstPercentage: 0, lineTotal: 227.24 },
+            { prescriptionItemId: 2, stockBatchId: 502, medicineName: 'Tab Five', quantity: 3, unitPrice: 2.43, gstPercentage: 5, lineTotal: 7.29 },
+          ],
+        });
+      }
+      if (url.includes('/api/Billing/appointments/3017/prescription')) {
+        return jsonResponse({
+          appointmentId: 3017,
+          medicines: [
+            { id: 1, medicineName: 'Tab Zero', prescribedQuantity: 2 },
+            { id: 2, medicineName: 'Tab Five', prescribedQuantity: 3 },
+          ],
+        });
+      }
+      if (url.includes('/api/hospital-payments/gateway-status')) {
+        return jsonResponse({ enabled: true, mode: 'Test', paymentLinksEnabled: true });
+      }
+      if (url.includes('/api/Billing/pharmacy') && method === 'POST') {
+        const created = {
+          id: 4025,
+          invoiceNumber: 'BILL-4025',
+          appointmentId: 3017,
+          patientId: 2017,
+          patientName: 'Haripriya',
+          billingType: 'Pharmacy',
+          subTotal: 234.53,
+          gstPercentage: 0.15,
+          gstAmount: 0.36,
+          cgstAmount: 0.18,
+          sgstAmount: 0.18,
+          totalAmount: 234.89,
+          paidAmount: 0,
+          outstandingAmount: 234.89,
+          status: 'Pending',
+          paymentMode: 'Cashfree',
+        };
+        savedBills.push(created);
+        return jsonResponse(created);
+      }
+      if (url.includes('/api/Billing/pharmacy') && method === 'GET') return jsonResponse(savedBills);
+      if (url.includes('/api/Billing/4025')) return jsonResponse({ id: 4025, ...savedBills[0] });
+      if (url.includes('/api/hospital-payments/bills/4025/orders')) {
+        return jsonResponse({ billingId: 4025, outstandingAmount: 234.89, reservedAmount: 0, availableAmount: 234.89, orders: [], paymentLinks: [] });
+      }
+      if (url.includes('/api/InvoiceSettings') || url.includes('/api/Billing/payment-instructions')) return jsonResponse({});
+      return jsonResponse([]);
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/reception/billing?mode=pharmacy']}>
+        <ToastProvider>
+          <ReceptionBilling />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await waitFor(() => container.querySelector('.rc-btn-toggle-bill-form')));
+    const formSelects = container.querySelectorAll('.rc-billing-form select');
+    await waitFor(() => expect(Array.from(formSelects[0].options).some((o) => o.value === '3017')).toBe(true));
+    fireEvent.change(formSelects[0], { target: { value: '3017' } });
+
+    await waitFor(() => expect(screen.getByText('Tab Five')).toBeInTheDocument());
+    const totalRowText = container.querySelector('.rc-service-total-row').textContent;
+    expect(totalRowText).toContain('234.53');
+    expect(totalRowText).toContain('0.18');
+    expect(totalRowText).toContain('234.89');
+
+    fireEvent.change(formSelects[1], { target: { value: 'Cashfree' } });
+    fireEvent.click(screen.getByRole('button', { name: /Submit/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /Invoice payment/i });
+    await waitFor(() => expect(within(dialog).getByText(/Pay Full \(₹234\.89\)/i)).toBeInTheDocument());
+    window.history.pushState({}, '', '/');
+  });
+
+  test('reads Diagnostic GST percentage and taxInclusive dynamically from lab-tests endpoint', async () => {
+    window.history.pushState({}, '', '/reception/billing?mode=diagnostic');
+    global.fetch = jest.fn(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.includes('/api/Billing/appointments') && !url.includes('/lab-tests')) {
+        return jsonResponse([{ appointmentId: 88, id: 88, patientId: 40, patientName: 'Vikram', doctorId: 1, doctorName: 'Dr. Roy', hospitalId: 1, branchId: 1, branchName: 'Main Branch', appointmentDate: new Date().toISOString().slice(0, 10), startTime: '11:30 AM', status: 'Completed' }]);
+      }
+      if (url.includes('/api/Billing/appointments/88/lab-tests')) {
+        return jsonResponse({ appointmentId: 88, gstPercentage: 12, taxInclusive: false, taxType: 'CGST_SGST', labCharge: 500 });
+      }
+      if (url.includes('/api/Lab/orders')) {
+        return jsonResponse([{ labOrderId: 700, appointmentId: 88, testName: 'X-Ray Chest', category: 'Radiology', price: 500, status: 'Completed' }]);
+      }
+      if (url.includes('/api/hospital-payments/gateway-status')) return jsonResponse({ enabled: true, mode: 'Test', paymentLinksEnabled: true });
+      if (url.includes('/api/InvoiceSettings') || url.includes('/api/Billing/payment-instructions')) return jsonResponse({});
+      return jsonResponse([]);
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/reception/billing?mode=diagnostic']}>
+        <ToastProvider>
+          <ReceptionBilling />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await waitFor(() => container.querySelector('.rc-btn-toggle-bill-form')));
+    const formSelects = container.querySelectorAll('.rc-billing-form select');
+    await waitFor(() => expect(Array.from(formSelects[0].options).some((o) => o.value === '88')).toBe(true));
+    fireEvent.change(formSelects[0], { target: { value: '88' } });
+
+    await waitFor(() => expect(screen.getByText('X-Ray Chest')).toBeInTheDocument());
+    const totalRowText = container.querySelector('.rc-service-total-row').textContent;
+    expect(totalRowText).toContain('500.00');
+    expect(totalRowText).toContain('30.00');
+    expect(totalRowText).toContain('560.00');
     window.history.pushState({}, '', '/');
   });
 });

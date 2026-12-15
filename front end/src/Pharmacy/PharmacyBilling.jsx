@@ -18,6 +18,8 @@ import { InvoicePaymentCheckout, ManualPaymentModal } from "../components/OpBill
 
 import { fetchHospitalPaymentGatewayStatus, unwrapPaymentData } from "../utils/paymentApi";
 
+import { getBillingTotals, getServiceLineBreakdowns } from "../Recepitionist/pages/serviceBillingTotals";
+
 import "./PharmacyBilling.css";
 
 
@@ -235,6 +237,11 @@ export default function PharmacyBilling() {
 
   const resolveMedicine = (row) => {
 
+    if (row.stockBatchId) {
+      const batchMatch = medicines.find((item) => String(field(item, "batchId", "stockBatchId")) === String(row.stockBatchId));
+      if (batchMatch) return batchMatch;
+    }
+
     if (row.medicineId) return medicines.find((item) => String(item.medicineId) === String(row.medicineId));
 
     const matches = medicines.filter((item) => nameKey(item.Name) === nameKey(row.medicineName));
@@ -243,7 +250,7 @@ export default function PharmacyBilling() {
 
   };
 
-  const pricedRows = rows.map((row) => {
+  const basePricedRows = rows.map((row) => {
 
     const medicine = resolveMedicine(row);
 
@@ -253,15 +260,33 @@ export default function PharmacyBilling() {
 
     const gst = row.gstPercentage ?? number(medicine?.GST) ?? 0;
 
-    const subtotal = price !== null && quantity !== null ? round(price * quantity) : 0;
-
-    const tax = round(subtotal * gst / 100);
-
-    return { ...row, medicine, price, gst, subtotal, tax, total: round(subtotal + tax) };
+    return { ...row, medicine, price, quantity, gst };
 
   });
 
-  const totals = pricedRows.reduce((sum, row) => ({ subtotal: round(sum.subtotal + row.subtotal), tax: round(sum.tax + row.tax), total: round(sum.total + row.total) }), { subtotal: 0, tax: 0, total: 0 });
+  const taxInputRows = basePricedRows.map((row) => ({
+    unitPrice: row.price !== null && row.quantity !== null ? row.price : 0,
+    quantity: row.price !== null && row.quantity !== null ? row.quantity : 0,
+    gstPercentage: row.gst,
+  }));
+
+  const lineBreakdowns = getServiceLineBreakdowns(taxInputRows, { taxInclusive: false, useItemGst: true });
+
+  const pricedRows = basePricedRows.map((row, index) => {
+    const breakdown = lineBreakdowns[index];
+    const subtotal = breakdown ? breakdown.taxableAmount : 0;
+    const tax = breakdown ? breakdown.gst : 0;
+    const total = breakdown ? breakdown.netAmount : 0;
+    return { ...row, subtotal, tax, total };
+  });
+
+  const billingSummaryTotals = getBillingTotals(taxInputRows, 0, { taxInclusive: false, useItemGst: true });
+
+  const totals = {
+    subtotal: billingSummaryTotals.subtotal,
+    tax: billingSummaryTotals.gst,
+    total: billingSummaryTotals.total,
+  };
 
   const invalidRows = pricedRows.some((row) => !(row.medicineId || row.medicine?.medicineId) || row.price === null || row.price < 0 || !Number.isInteger(Number(row.quantity)) || Number(row.quantity) <= 0 || row.gst < 0 || row.gst > 100);
 
@@ -355,10 +380,18 @@ export default function PharmacyBilling() {
           );
           if (!matches.length) return item;
           const saved = matches[0];
+          const matchRates = matches
+            .map((entry) => number(field(entry, "gstPercentage", "gst", "gstRate")))
+            .filter((rate) => rate !== null);
+          const resolvedGstPercentage = matchRates.length && matchRates.every((rate) => rate === matchRates[0])
+            ? matchRates[0]
+            : number(field(saved, "gstPercentage", "gst", "gstRate"));
           return {
             ...item,
             prescriptionItemId: itemId,
             medicineId: field(item, "medicineId", "catalogueMedicineId") || field(saved, "medicineId"),
+            stockBatchId: field(saved, "stockBatchId", "batchId") || field(item, "stockBatchId", "batchId"),
+            gstPercentage: resolvedGstPercentage ?? number(field(item, "gstPercentage", "gst", "gstRate")),
             dispensedQuantity: matches.reduce((total, entry) => total + (savedQuantity(entry) ?? 0), 0),
             unitPrice: field(saved, "unitPrice", "sellingPrice", "price") || field(item, "unitPrice", "sellingPrice", "price"),
           };
@@ -383,7 +416,7 @@ export default function PharmacyBilling() {
 
           key: `rx-${index}`, prescriptionItemId: field(item, "prescriptionItemId", "id"),
 
-          medicineId: field(item, "medicineId", "catalogueMedicineId"), medicineName: lineName(item),
+          medicineId: field(item, "medicineId", "catalogueMedicineId"), stockBatchId: field(item, "stockBatchId", "batchId") || null, medicineName: lineName(item),
 
           prescribedQuantity, dispensedQuantity, quantity: dispensedQuantity > 0 ? dispensedQuantity : prescribedQuantity,
 
@@ -478,10 +511,23 @@ export default function PharmacyBilling() {
     const confirmed = quantitiesByPrescriptionItem(saved);
     if (selectedItems.some((item) => confirmed.get(String(item.prescriptionItemId)) !== item.quantity))
       throw new Error("The backend did not confirm the selected dispensing quantities. Billing was not attempted.");
-    // Calculate expected charge from the actual saved batch prices, not catalogue estimates.
-    const confirmedCharge = round(saved.reduce((sum, item) =>
-      sum + (savedQuantity(item) ?? 0) * (number(field(item, "unitPrice")) ?? 0), 0));
-    if (confirmedCharge <= 0) throw new Error("Saved dispensing has no valid medicine charge.");
+    // Calculate expected charge (subtotal + batch GST) from saved batch records.
+    const confirmedTaxInput = saved.map((item) => {
+      const matchedRow = pricedRows.find(
+        (r) => String(r.prescriptionItemId) === String(field(item, "prescriptionItemId"))
+      );
+      return {
+        unitPrice: number(field(item, "unitPrice")) ?? 0,
+        quantity: savedQuantity(item) ?? 0,
+        gstPercentage: number(field(item, "gstPercentage", "gst", "gstRate")) ?? matchedRow?.gst ?? 0,
+      };
+    });
+    const confirmedTotals = getBillingTotals(confirmedTaxInput, 0, {
+      taxInclusive: false,
+      useItemGst: true,
+    });
+    const confirmedCharge = confirmedTotals.total;
+    if (confirmedTotals.subtotal <= 0) throw new Error("Saved dispensing has no valid medicine charge.");
 
 
     const response = unwrap(await pharmacyRequest(API_ENDPOINTS.billing.pharmacy, { method: "POST", body: {
@@ -627,6 +673,10 @@ export default function PharmacyBilling() {
       field(billAppointment, "clinicAddress", "hospitalAddress") ||
       branding.clinicAddress;
     const lines = billLines(bill);
+    const subTotalVal = number(field(bill, "subTotal", "subtotal", "medicineCharge", "medicineCharges"));
+    const gstVal = number(field(bill, "gstAmount", "taxAmount", "totalGst")) ?? 0;
+    const paidVal = paidAmountOf(bill);
+    const dueVal = outstandingAmountOf(bill);
     const frame = document.createElement("iframe");
     frame.title = "Pharmacy invoice print";
     frame.setAttribute("aria-hidden", "true");
@@ -659,15 +709,27 @@ export default function PharmacyBilling() {
       table{width:100%;border-collapse:collapse;table-layout:fixed;margin:8px 0 20px}thead{display:table-header-group}
       th,td{border:1px solid #dbe4ed;padding:11px 12px;vertical-align:top;overflow-wrap:anywhere}
       th{background:#eef7f7;font-size:11px;text-transform:uppercase;letter-spacing:.3px;text-align:left}
-      th:first-child,td:first-child{width:7%;text-align:center}th:nth-child(2){width:43%}
-      th:nth-child(3),td:nth-child(3){width:12%;text-align:center}th:nth-child(4),td:nth-child(4),th:nth-child(5),td:nth-child(5){width:19%;text-align:right}
-      tr{break-inside:avoid}.total{display:flex;justify-content:space-between;align-items:center;gap:24px;margin-left:auto;width:45%;padding:14px 16px;border:1px solid #cce5e2;border-radius:6px;background:#f0fdfa;font-weight:bold}
+      th:first-child,td:first-child{width:6%;text-align:center}th:nth-child(2){width:36%}
+      th:nth-child(3),td:nth-child(3){width:10%;text-align:center}th:nth-child(4),td:nth-child(4),th:nth-child(5),td:nth-child(5),th:nth-child(6),td:nth-child(6){width:16%;text-align:right}
+      tr{break-inside:avoid}.summary-box{margin-left:auto;width:48%;border:1px solid #cce5e2;border-radius:6px;background:#f0fdfa;overflow:hidden}
+      .summary-row{display:flex;justify-content:space-between;align-items:center;padding:8px 16px;border-bottom:1px solid #d7eeeb;font-size:13px}
+      .total{display:flex;justify-content:space-between;align-items:center;gap:24px;padding:12px 16px;font-weight:bold}
       .total strong{font-size:20px;white-space:nowrap}@media print{body{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
     </style></head><body>
       <header>${branding.logoUrl ? `<img src="${escapeHtml(branding.logoUrl)}" alt="Clinic logo">` : ""}<div><h1>${escapeHtml(branding.headerTitle)}</h1><p class="subtitle">Pharmacy Invoice</p>${clinicAddress ? `<p class="clinic-address">${escapeHtml(clinicAddress)}</p>` : ""}</div></header>
       <div class="meta"><p><span class="label">Invoice number</span><strong>${escapeHtml(invoiceOf(bill))}</strong></p><p><span class="label">Patient</span><strong>${escapeHtml(field(bill, "patientName") || field(appointment, "patientName"))}</strong></p><p><span class="label">Payment mode</span>${escapeHtml(field(bill, "paymentMethod", "paymentMode"))}</p></div>
-      <table><thead><tr><th>No.</th><th>Medicine</th><th>Quantity</th><th>Unit price</th><th>Amount</th></tr></thead><tbody>${lines.map((row, index) => `<tr><td>${index + 1}</td><td>${escapeHtml(lineName(row))}</td><td>${escapeHtml(field(row, "quantity", "dispensedQuantity", "prescribedQuantity"))}</td><td>${escapeHtml(money(field(row, "unitPrice", "sellingPrice", "price")))}</td><td>${escapeHtml(money(field(row, "totalAmount", "amount", "lineTotal")))}</td></tr>`).join("")}</tbody></table>
-      <div class="total"><span>Total amount</span><strong>${escapeHtml(money(amountOf(bill)))}</strong></div>
+      <table><thead><tr><th>No.</th><th>Medicine</th><th>Quantity</th><th>Unit price</th><th>GST</th><th>Amount</th></tr></thead><tbody>${lines.map((row, index) => {
+        const lineRate = number(field(row, "gstPercentage", "gst", "gstRate"));
+        const lineTax = number(field(row, "gstAmount", "taxAmount")) ?? 0;
+        const gstLabel = lineRate ? `${money(lineTax)} (${lineRate}%)` : money(lineTax);
+        return `<tr><td>${index + 1}</td><td>${escapeHtml(lineName(row))}</td><td>${escapeHtml(field(row, "quantity", "dispensedQuantity", "prescribedQuantity"))}</td><td>${escapeHtml(money(field(row, "unitPrice", "sellingPrice", "price")))}</td><td>${escapeHtml(gstLabel)}</td><td>${escapeHtml(money(field(row, "lineTotalWithTax", "totalAmount", "amount", "lineTotal")))}</td></tr>`;
+      }).join("")}</tbody></table>
+      <div class="summary-box">
+        ${subTotalVal !== null ? `<div class="summary-row"><span>Subtotal</span><span>${escapeHtml(money(subTotalVal))}</span></div>` : ""}
+        <div class="summary-row"><span>GST</span><span>${escapeHtml(money(gstVal))}</span></div>
+        <div class="total"><span>Total amount</span><strong>${escapeHtml(money(amountOf(bill)))}</strong></div>
+        ${!isPaid(bill) && paidVal > 0 ? `<div class="summary-row"><span>Paid</span><span>${escapeHtml(money(paidVal))}</span></div><div class="summary-row"><span>Balance due</span><span>${escapeHtml(money(dueVal))}</span></div>` : ""}
+      </div>
       <p style="margin-top:20px;break-inside:avoid"><strong>Payment status: ${escapeHtml(statusOf(bill))}</strong></p>
     </body></html>`;
     document.body.appendChild(frame);
@@ -685,20 +747,6 @@ export default function PharmacyBilling() {
 
   const selectedLines = selected ? billLines(selected) : [];
 
-  const savedLines = savedBill ? billLines(savedBill) : [];
-
-  const summary = savedBill ? {
-
-    subtotal: number(field(savedBill, "subtotal", "medicineCharge", "medicineCharges")),
-
-    tax: number(field(savedBill, "taxAmount", "gstAmount", "totalGst")),
-
-    total: number(amountOf(savedBill)),
-
-  } : totals;
-
-  const showManualReferenceInput = paymentMethod !== "Cash" && gatewayStatus?.enabled === false;
-  const cashfreeActive = gatewayStatus?.enabled !== false;
   const liveExistingBill = existingAppointmentBill
     ? bills.find((bill) => String(idOf(bill)) === String(idOf(existingAppointmentBill))) ||
       (appointmentId ? billForAppointment(bills, appointmentId) : null) ||
@@ -707,6 +755,21 @@ export default function PharmacyBilling() {
   const activeComposerBill = liveExistingBill || (savedBill
     ? bills.find((bill) => String(idOf(bill)) === String(idOf(savedBill))) || savedBill
     : null);
+  const summaryBill = savedBill || liveExistingBill;
+  const summaryLines = summaryBill ? billLines(summaryBill) : [];
+
+  const summary = summaryBill ? {
+
+    subtotal: number(field(summaryBill, "subTotal", "subtotal", "medicineCharge", "medicineCharges")) ?? totals.subtotal,
+
+    tax: number(field(summaryBill, "gstAmount", "taxAmount", "totalGst")) ?? 0,
+
+    total: number(amountOf(summaryBill)) ?? totals.total,
+
+  } : totals;
+
+  const showManualReferenceInput = paymentMethod !== "Cash" && gatewayStatus?.enabled === false;
+  const cashfreeActive = gatewayStatus?.enabled !== false;
   const ledgerSectionRef = useRef(null);
 
   const openBillHistory = (bill) => run(async () => {
@@ -851,7 +914,7 @@ export default function PharmacyBilling() {
 
       </section>
 
-      <aside className="phb-panel phb-summary"><h3>Bill Summary</h3>{savedBill && <p>Saved invoice amounts</p>}<dl><div><dt>Medicine items</dt><dd>{savedBill ? savedLines.length || "?" : rows.length}</dd></div><div><dt>Stock units</dt><dd>{savedBill ? savedLines.length ? savedLines.reduce((sum, row) => sum + (number(field(row, "dispensedQuantity", "quantity", "prescribedQuantity")) ?? 0), 0) : "?" : pricedRows.reduce((sum, row) => sum + (number(row.quantity) ?? 0), 0)}</dd></div><div><dt>Subtotal</dt><dd>{money(summary.subtotal)}</dd></div><div><dt>GST</dt><dd>{money(summary.tax)}</dd></div><div className="phb-grand-total"><dt>{savedBill ? "Saved bill total" : "Estimated total"}</dt><dd>{money(summary.total)}</dd></div></dl><button className="phb-button phb-button-primary" disabled={busy || loading || detailLoading || !appointmentId || !rows.length || invalidRows || Boolean(createdBillId) || Boolean(existingAppointmentBill)} onClick={create}><ReceiptText size={18} />{busy ? "Processing payment..." : savedBill && isPaid(savedBill) ? "Payment successful" : createdBillId ? "Bill saved" : "Verify Dispensing & Generate Bill"}</button>{createdBillId && <p className="phb-summary-note">{savedBill && isPaid(savedBill) ? "Payment successful. The paid invoice is saved below." : "Invoice saved. Check its payment status below before retrying."}</p>}</aside>
+      <aside className="phb-panel phb-summary"><h3>Bill Summary</h3>{summaryBill && <p>Saved invoice amounts</p>}<dl><div><dt>Medicine items</dt><dd>{summaryBill ? summaryLines.length || rows.length || "?" : rows.length}</dd></div><div><dt>Stock units</dt><dd>{summaryBill ? summaryLines.length ? summaryLines.reduce((sum, row) => sum + (number(field(row, "dispensedQuantity", "quantity", "prescribedQuantity")) ?? 0), 0) : pricedRows.length ? pricedRows.reduce((sum, row) => sum + (number(row.quantity) ?? 0), 0) : "?" : pricedRows.reduce((sum, row) => sum + (number(row.quantity) ?? 0), 0)}</dd></div><div><dt>Subtotal</dt><dd>{money(summary.subtotal)}</dd></div><div><dt>GST</dt><dd>{money(summary.tax)}</dd></div><div className="phb-grand-total"><dt>{summaryBill ? "Saved bill total" : "Estimated total"}</dt><dd>{money(summary.total)}</dd></div></dl><button className="phb-button phb-button-primary" disabled={busy || loading || detailLoading || !appointmentId || !rows.length || invalidRows || Boolean(createdBillId) || Boolean(existingAppointmentBill)} onClick={create}><ReceiptText size={18} />{busy ? "Processing payment..." : savedBill && isPaid(savedBill) ? "Payment successful" : createdBillId ? "Bill saved" : "Verify Dispensing & Generate Bill"}</button>{createdBillId && <p className="phb-summary-note">{savedBill && isPaid(savedBill) ? "Payment successful. The paid invoice is saved below." : "Invoice saved. Check its payment status below before retrying."}</p>}</aside>
 
     </div>
 
@@ -859,7 +922,7 @@ export default function PharmacyBilling() {
  <button type="button" disabled={currentPage === 0} onClick={() => changePage(currentPage - 1)}>Previous</button>
  {Array.from({ length: Math.min(10, pageCount) }, (_, index) => Math.min(Math.max(0, currentPage - 4), Math.max(0, pageCount - 10)) + index).map(page => <button type="button" key={page} aria-current={page === currentPage ? 'page' : undefined} onClick={() => changePage(page)}>{page + 1}</button>)}
  <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => changePage(currentPage + 1)}>Next</button>
- </nav><header className="phb-panel-title"><span><ReceiptText size={20} />Saved Pharmacy Bills</span><small>{paidBills.length} paid · {bills.length - paidBills.length} pending</small></header><div className="phb-ledger-toolbar"><label><Search size={17} /><input type="search" aria-label="Search pharmacy bills" placeholder="Search patient or invoice..." value={search} onChange={(event) => setSearch(event.target.value)} /></label><select aria-label="Filter payment status" value={billFilter} onChange={(event) => setBillFilter(event.target.value)}><option value="all">All bills</option><option value="paid">Paid bills</option><option value="pending">Pending bills</option></select></div><div className="phb-table-scroll"><table className="phb-table"><thead><tr><th>Patient & Invoice</th><th data-column-kind="center">Date</th><th>Payment Status</th><th data-column-kind="center">Total Amount</th><th data-column-kind="center" style={{ textAlign: "center" }}>Actions</th></tr></thead><tbody>{loading && !bills.length ? <tr><td colSpan={5}>Loading saved bills...</td></tr> : !filteredBills.length ? <tr><td colSpan={5}>No pharmacy bills found.</td></tr> : pageRows.map((bill, index) => <React.Fragment key={idOf(bill) || index}><tr className={selected && String(idOf(selected)) === String(idOf(bill)) ? "phb-history-owner" : ""}><td><strong>{field(bill, "patientName") || "—"}</strong><small>#{invoiceOf(bill)}</small></td><td>{String(field(bill, "createdAt", "billDate", "invoiceDate") || "—").slice(0, 10)}</td><td><span className={`phb-status ${isPaid(bill) ? "is-paid" : paidAmountOf(bill) > 0 || statusOf(bill).toLowerCase() === "partially paid" ? "is-partial" : ""}`}>{statusOf(bill)}</span></td><td><strong>{money(amountOf(bill))}</strong>{!isPaid(bill) && paidAmountOf(bill) > 0 && <><small style={{ display: "block", color: "#0f766e" }}>Paid: {money(paidAmountOf(bill))}</small><small style={{ display: "block", color: "#b45309" }}>Due: {money(outstandingAmountOf(bill))}</small></>}</td><td><div className="phb-ledger-actions">{!isPaid(bill) && <button type="button" className="phb-button phb-button-light" disabled={busy || !idOf(bill) || String(idOf(bill)) === paymentReviewBlockedId} onClick={() => run(() => openManualPayment(bill))}><CreditCard size={16} />Record payment</button>}{!isPaid(bill) && cashfreeActive && <button type="button" className="phb-button phb-button-primary" disabled={busy || !idOf(bill) || String(idOf(bill)) === paymentReviewBlockedId} onClick={() => run(() => openCashfreeCheckout(bill))}><CreditCard size={16} />{paidAmountOf(bill) > 0 ? "Pay Balance (Cashfree)" : "Pay with Cashfree"}</button>}<button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => run(() => view(bill))}><Eye size={16} />View Bill</button><button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => printBill(bill)}><Printer size={16} />Print Bill</button><button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => run(async () => { await view(bill); const result = await pharmacyRequest(API_ENDPOINTS.billing.paymentHistory, { params: { billId: idOf(bill) } }); const list = collection(result, ["payments", "transactions", "paymentTransactions"]); if (!list) throw new Error("Unexpected payment history response."); setPayments(list); })}><History size={16} />Payment history</button></div></td></tr>{payments !== null && String(idOf(selected)) === String(idOf(bill)) && <tr className="phb-history-expansion"><td colSpan={5}><div className="phb-history phb-row-history"><header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "12px" }}><h4 style={{ margin: 0 }}>Payment Transactions</h4><button type="button" className="phb-icon-button" aria-label="Close payment history" title="Close payment history" disabled={busy} onClick={() => { setPayments(null); setSelected(null); }}><X size={18} /></button></header>{payments.length ? payments.map((payment, index) => <div key={index}><span>{field(payment, "paymentMethod", "method") || "Payment"}</span><strong>{money(field(payment, "amount", "paidAmount", "paymentAmount"))}</strong> <span>{paymentDateOf(payment)}</span><span>{field(payment, "transactionId", "referenceNumber", "reference") || "-"}</span></div>) : <p>No payment transactions recorded.</p>}</div></td></tr>}{selected && payments === null && String(idOf(selected)) === String(idOf(bill)) && <tr className="phb-bill-expansion"><td colSpan={5}><section className="phb-panel phb-saved-detail"><header className="phb-panel-title"><span><ReceiptText size={20} />Invoice {invoiceOf(selected)}</span><button className="phb-icon-button" aria-label="Close bill details" disabled={busy} onClick={() => setSelected(null)}><X size={18} /></button></header><div className="phb-invoice-summary"><div><small>Patient</small><strong>{field(selected, "patientName") || "—"}</strong></div><div><small>Saved total</small><strong>{money(amountOf(selected))}</strong></div><div><small>Paid / Balance due</small><strong>{money(paidAmountOf(selected))} / {money(outstandingAmountOf(selected))}</strong></div><span className={`phb-status ${isPaid(selected) ? "is-paid" : paidAmountOf(selected) > 0 || statusOf(selected).toLowerCase() === "partially paid" ? "is-partial" : ""}`}>{statusOf(selected)}</span></div>{selectedLines.length > 0 && <div className="phb-table-scroll"><table className="phb-table"><thead><tr><th>Medicine</th><th data-column-kind="number">Quantity</th><th data-column-kind="number">Unit price</th><th data-column-kind="number">Amount</th></tr></thead><tbody>{selectedLines.map((row, index) => <tr key={index}><td>{lineName(row)}</td><td>{field(row, "quantity", "dispensedQuantity", "prescribedQuantity")}</td><td>{money(field(row, "unitPrice", "sellingPrice", "price"))}</td><td>{money(field(row, "totalAmount", "amount", "lineTotal"))}</td></tr>)}</tbody></table></div>}<div className="phb-detail-actions"><button className="phb-button phb-button-light" disabled={busy} onClick={() => run(() => view(selected))}><RefreshCw size={16} />Refresh status</button>{!isPaid(selected) && <button type="button" className="phb-button phb-button-light" disabled={busy || number(amountOf(selected)) === null || String(idOf(selected)) === paymentReviewBlockedId} onClick={() => run(() => openManualPayment(selected))}><CreditCard size={17} />Collect manual payment</button>}{!isPaid(selected) && cashfreeActive && <button type="button" className="phb-button phb-button-primary" disabled={busy || number(amountOf(selected)) === null || String(idOf(selected)) === paymentReviewBlockedId} onClick={() => run(() => openCashfreeCheckout(selected))}><CreditCard size={17} />Pay balance via Cashfree</button>}{isPaid(selected) && <span className="phb-status is-paid">Paid</span>}</div></section></td></tr>}</React.Fragment>)}</tbody></table></div></section>
+ </nav><header className="phb-panel-title"><span><ReceiptText size={20} />Saved Pharmacy Bills</span><small>{paidBills.length} paid · {bills.length - paidBills.length} pending</small></header><div className="phb-ledger-toolbar"><label><Search size={17} /><input type="search" aria-label="Search pharmacy bills" placeholder="Search patient or invoice..." value={search} onChange={(event) => setSearch(event.target.value)} /></label><select aria-label="Filter payment status" value={billFilter} onChange={(event) => setBillFilter(event.target.value)}><option value="all">All bills</option><option value="paid">Paid bills</option><option value="pending">Pending bills</option></select></div><div className="phb-table-scroll"><table className="phb-table"><thead><tr><th>Patient & Invoice</th><th data-column-kind="center">Date</th><th>Payment Status</th><th data-column-kind="center">Total Amount</th><th data-column-kind="center" style={{ textAlign: "center" }}>Actions</th></tr></thead><tbody>{loading && !bills.length ? <tr><td colSpan={5}>Loading saved bills...</td></tr> : !filteredBills.length ? <tr><td colSpan={5}>No pharmacy bills found.</td></tr> : pageRows.map((bill, index) => <React.Fragment key={idOf(bill) || index}><tr className={selected && String(idOf(selected)) === String(idOf(bill)) ? "phb-history-owner" : ""}><td><strong>{field(bill, "patientName") || "—"}</strong><small>#{invoiceOf(bill)}</small></td><td>{String(field(bill, "createdAt", "billDate", "invoiceDate") || "—").slice(0, 10)}</td><td><span className={`phb-status ${isPaid(bill) ? "is-paid" : paidAmountOf(bill) > 0 || statusOf(bill).toLowerCase() === "partially paid" ? "is-partial" : ""}`}>{statusOf(bill)}</span></td><td><strong>{money(amountOf(bill))}</strong>{!isPaid(bill) && paidAmountOf(bill) > 0 && <><small style={{ display: "block", color: "#0f766e" }}>Paid: {money(paidAmountOf(bill))}</small><small style={{ display: "block", color: "#b45309" }}>Due: {money(outstandingAmountOf(bill))}</small></>}</td><td><div className="phb-ledger-actions">{!isPaid(bill) && <button type="button" className="phb-button phb-button-light" disabled={busy || !idOf(bill) || String(idOf(bill)) === paymentReviewBlockedId} onClick={() => run(() => openManualPayment(bill))}><CreditCard size={16} />Record payment</button>}{!isPaid(bill) && cashfreeActive && <button type="button" className="phb-button phb-button-primary" disabled={busy || !idOf(bill) || String(idOf(bill)) === paymentReviewBlockedId} onClick={() => run(() => openCashfreeCheckout(bill))}><CreditCard size={16} />{paidAmountOf(bill) > 0 ? "Pay Balance (Cashfree)" : "Pay with Cashfree"}</button>}<button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => run(() => view(bill))}><Eye size={16} />View Bill</button><button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => printBill(bill)}><Printer size={16} />Print Bill</button><button className="phb-button phb-button-light" disabled={busy || !idOf(bill)} onClick={() => run(async () => { await view(bill); const result = await pharmacyRequest(API_ENDPOINTS.billing.paymentHistory, { params: { billId: idOf(bill) } }); const list = collection(result, ["payments", "transactions", "paymentTransactions"]); if (!list) throw new Error("Unexpected payment history response."); setPayments(list); })}><History size={16} />Payment history</button></div></td></tr>{payments !== null && String(idOf(selected)) === String(idOf(bill)) && <tr className="phb-history-expansion"><td colSpan={5}><div className="phb-history phb-row-history"><header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "12px" }}><h4 style={{ margin: 0 }}>Payment Transactions</h4><button type="button" className="phb-icon-button" aria-label="Close payment history" title="Close payment history" disabled={busy} onClick={() => { setPayments(null); setSelected(null); }}><X size={18} /></button></header>{payments.length ? payments.map((payment, index) => <div key={index}><span>{field(payment, "paymentMethod", "method") || "Payment"}</span><strong>{money(field(payment, "amount", "paidAmount", "paymentAmount"))}</strong><span>{field(payment, "paymentDate", "paidDate", "createdAt")}</span><span>{field(payment, "transactionId", "referenceNumber", "reference") || "-"}</span></div>) : <p>No payment transactions recorded.</p>}</div></td></tr>}{selected && payments === null && String(idOf(selected)) === String(idOf(bill)) && <tr className="phb-bill-expansion"><td colSpan={5}><section className="phb-panel phb-saved-detail"><header className="phb-panel-title"><span><ReceiptText size={20} />Invoice {invoiceOf(selected)}</span><button className="phb-icon-button" aria-label="Close bill details" disabled={busy} onClick={() => setSelected(null)}><X size={18} /></button></header><div className="phb-invoice-summary"><div><small>Patient</small><strong>{field(selected, "patientName") || "—"}</strong></div><div><small>Subtotal / GST</small><strong>{money(field(selected, "subTotal", "subtotal", "medicineCharge"))} / {money(field(selected, "gstAmount", "taxAmount", "totalGst") ?? 0)}</strong></div><div><small>Saved total</small><strong>{money(amountOf(selected))}</strong></div><div><small>Paid / Balance due</small><strong>{money(paidAmountOf(selected))} / {money(outstandingAmountOf(selected))}</strong></div><span className={`phb-status ${isPaid(selected) ? "is-paid" : paidAmountOf(selected) > 0 || statusOf(selected).toLowerCase() === "partially paid" ? "is-partial" : ""}`}>{statusOf(selected)}</span></div>{selectedLines.length > 0 && <div className="phb-table-scroll"><table className="phb-table"><thead><tr><th>Medicine</th><th data-column-kind="number">Quantity</th><th data-column-kind="number">Unit price</th><th data-column-kind="number">GST</th><th data-column-kind="number">Amount</th></tr></thead><tbody>{selectedLines.map((row, index) => <tr key={index}><td>{lineName(row)}</td><td>{field(row, "quantity", "dispensedQuantity", "prescribedQuantity")}</td><td>{money(field(row, "unitPrice", "sellingPrice", "price"))}</td><td>{number(field(row, "gstPercentage", "gst", "gstRate")) ? `${money(field(row, "gstAmount", "taxAmount") ?? 0)} (${number(field(row, "gstPercentage", "gst", "gstRate"))}%)` : money(field(row, "gstAmount", "taxAmount") ?? 0)}</td><td>{money(field(row, "lineTotalWithTax", "totalAmount", "amount", "lineTotal"))}</td></tr>)}</tbody></table></div>}<div className="phb-detail-actions"><button className="phb-button phb-button-light" disabled={busy} onClick={() => run(() => view(selected))}><RefreshCw size={16} />Refresh status</button>{!isPaid(selected) && <button type="button" className="phb-button phb-button-light" disabled={busy || number(amountOf(selected)) === null || String(idOf(selected)) === paymentReviewBlockedId} onClick={() => run(() => openManualPayment(selected))}><CreditCard size={17} />Collect manual payment</button>}{!isPaid(selected) && cashfreeActive && <button type="button" className="phb-button phb-button-primary" disabled={busy || number(amountOf(selected)) === null || String(idOf(selected)) === paymentReviewBlockedId} onClick={() => run(() => openCashfreeCheckout(selected))}><CreditCard size={17} />Pay balance via Cashfree</button>}{isPaid(selected) && <span className="phb-status is-paid">Paid</span>}</div></section></td></tr>}</React.Fragment>)}</tbody></table></div></section>
 
   </section>;
 
