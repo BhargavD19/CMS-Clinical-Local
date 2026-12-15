@@ -110,6 +110,10 @@ builder.Services.AddHostedService<
 // PAYMENTS - Shared HTTP client factory for location lookups and payment gateways.
 // Register once; all services use the same factory.
 builder.Services.AddHttpClient();
+builder.Services.AddHttpClient("CashfreePG", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(30);
+});
 // ======================================================
 // 3. CONTROLLERS
 // ======================================================
