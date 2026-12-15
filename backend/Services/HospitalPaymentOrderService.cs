@@ -274,9 +274,7 @@ public sealed class HospitalPaymentOrderService
                 x.HospitalId == hospitalId, ct);
 
         if (merchant == null ||
-            !merchant.IsEnabled || !merchant.IsCredentialVerified || merchant.Provider != "Cashfree" ||
-            (merchant.Mode == "Live" && (merchant.KycStatus != "Approved" ||
-            string.IsNullOrWhiteSpace(merchant.ProviderMerchantAccountId))))
+            !merchant.IsEnabled || !merchant.IsCredentialVerified || merchant.Provider != "Cashfree")
         {
             return new ConflictObjectResult(new
             {
@@ -329,8 +327,7 @@ public sealed class HospitalPaymentOrderService
             if (!await _db.HospitalMerchantSettings.AsNoTracking().AnyAsync(x =>
                 x.HospitalId == hospitalId && x.Provider == "Cashfree" &&
                 x.Mode == merchant.Mode && x.IsEnabled && x.IsCredentialVerified &&
-                x.ProviderMerchantAccountId == merchant.ProviderMerchantAccountId &&
-                (x.Mode == "Test" || x.KycStatus == "Approved"), ct))
+                x.ProviderMerchantAccountId == merchant.ProviderMerchantAccountId, ct))
                 return new ConflictObjectResult(new { message = "Merchant configuration changed. Reload before payment." });
 
             // The invoice ledger is shared by payment methods. Do not mix gateway modes.
@@ -352,16 +349,13 @@ public sealed class HospitalPaymentOrderService
                         x.Status != "Cancelled" && x.Status != "Canceled", ct))
                     return new ConflictObjectResult(new { message = "Appointment invoice context mismatch." });
 
-                var isLiveMode = PaymentModePolicy.IsLiveMode(merchant.Mode);
                 var expectedMerchantAccount = merchant.ProviderMerchantAccountId;
-                if ((isLiveMode && string.IsNullOrWhiteSpace(expectedMerchantAccount)) ||
-                    !await _db.HospitalMerchantSettings.AsNoTracking().AnyAsync(x =>
+                if (!await _db.HospitalMerchantSettings.AsNoTracking().AnyAsync(x =>
                         x.HospitalId == hospitalId && x.Provider == "Cashfree" &&
                         x.Mode == merchant.Mode && x.IsEnabled && x.IsCredentialVerified &&
                         (expectedMerchantAccount == null
                             ? x.ProviderMerchantAccountId == null
-                            : x.ProviderMerchantAccountId == expectedMerchantAccount) &&
-                        (x.Mode == "Test" || x.KycStatus == "Approved"), ct))
+                            : x.ProviderMerchantAccountId == expectedMerchantAccount), ct))
                     return new ConflictObjectResult(new { message = "Appointment merchant context requires verification." });
 
                 // Legacy attempts have no shared reservation. Never assume they are safe to ignore.
@@ -1025,9 +1019,7 @@ public sealed class HospitalPaymentOrderService
             merchant.IsCredentialVerified &&
             merchant.Provider == "Cashfree" &&
             PaymentModePolicy.IsValidMode(merchant.Mode) &&
-            IsFinancialEnvironmentAllowed(merchant.Mode) &&
-            (merchant.Mode != "Live" ||
-             (merchant.KycStatus == "Approved" && !string.IsNullOrWhiteSpace(merchant.ProviderMerchantAccountId)));
+            IsFinancialEnvironmentAllowed(merchant.Mode);
 
         bool credentialReady = false;
         if (merchantReady && merchant != null)

@@ -445,9 +445,8 @@ public sealed class HospitalPaymentAllocationService
             if (!await _db.HospitalMerchantSettings.AsNoTracking().AnyAsync(x =>
                 x.HospitalId == hospitalId && x.Provider == Provider &&
                 x.Mode == order.Mode && x.IsCredentialVerified &&
-                (order.Mode != "Live" || x.KycStatus == "Approved") &&
                 (pinnedMerchantAccount == null
-                    ? (order.Mode == "Test" && x.ProviderMerchantAccountId == null)
+                    ? x.ProviderMerchantAccountId == null
                     : x.ProviderMerchantAccountId == pinnedMerchantAccount),
                 cancellationToken))
                 return false;

@@ -301,6 +301,7 @@ export const submitHospitalOnboarding = () => paymentApi('POST hospital/payment-
 export const fetchHospitalOnboardingReviews = () => paymentApi('GET platform/payment-onboarding/hospitals');
 export const reviewHospitalOnboarding = (hospitalId, body) => paymentApi('PUT platform/payment-onboarding/hospitals/{hospitalId}', { params: { hospitalId }, body });
 export const fetchCmsOnboarding = () => paymentApi('GET platform/payment-onboarding/cms-owner');
+export const submitCmsOnboarding = () => paymentApi('POST platform/payment-onboarding/cms-owner/submit');
 export const reviewCmsOnboarding = (body) => paymentApi('PUT platform/payment-onboarding/cms-owner', { body });
 
 export const createHospitalRefund = (transactionId, body) => paymentApi('POST hospital-payments/transactions/{transactionId}/refunds', { params: { transactionId }, body });

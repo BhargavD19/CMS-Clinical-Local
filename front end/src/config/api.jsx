@@ -1,4 +1,4 @@
-const DEFAULT_API_BASE_URL ="https://agencies-constitutional-automobile-subtle.trycloudflare.com";
+const DEFAULT_API_BASE_URL =" https://burton-jan-paperback-today.trycloudflare.com";
 const DEFAULT_API_ASSET_BASE_URL = DEFAULT_API_BASE_URL;
 export const CMS_GLOBAL_SETTINGS_KEY = "cms_global_settings";
 
@@ -1030,13 +1030,20 @@ export const PAYMENT_API_CONTRACTS = {
     "fields": [
       "status",
       "providerMerchantAccountId",
-      "notes"
+      "notes",
+      "mode"
     ],
     "required": []
   },
   "GET platform/payment-onboarding/cms-owner": {
     "method": "GET",
     "path": "platform/payment-onboarding/cms-owner",
+    "auth": "superadmin",
+    "query": []
+  },
+  "POST platform/payment-onboarding/cms-owner/submit": {
+    "method": "POST",
+    "path": "platform/payment-onboarding/cms-owner/submit",
     "auth": "superadmin",
     "query": []
   },
@@ -1048,7 +1055,8 @@ export const PAYMENT_API_CONTRACTS = {
     "fields": [
       "status",
       "providerMerchantAccountId",
-      "notes"
+      "notes",
+      "mode"
     ],
     "required": []
   },

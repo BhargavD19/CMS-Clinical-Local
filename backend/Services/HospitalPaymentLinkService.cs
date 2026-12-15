@@ -124,8 +124,7 @@ public sealed class HospitalPaymentLinkService
             }
             var merchant = await _db.HospitalMerchantSettings.AsNoTracking().SingleOrDefaultAsync(x => x.HospitalId == hospitalId, ct);
             if (merchant == null || merchant.Provider != "Cashfree" || !merchant.IsEnabled || !merchant.IsCredentialVerified ||
-                !PaymentModePolicy.IsValidMode(merchant.Mode) || (merchant.Mode == "Live" &&
-                (merchant.KycStatus != "Approved" || string.IsNullOrWhiteSpace(merchant.ProviderMerchantAccountId))))
+                !PaymentModePolicy.IsValidMode(merchant.Mode))
                 return Error(409, "Hospital Cashfree merchant is not eligible.");
             if (!IsFinancialEnvironmentAllowed(merchant.Mode))
                 return Error(409, "Merchant mode does not match the configured financial database environment.");
