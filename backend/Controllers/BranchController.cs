@@ -37,6 +37,14 @@ public class BranchController : ControllerBase
 
     private sealed record PostalLocation(string City, string District, string State, string Country);
 
+    private static string? ResolveBranchAddress(string? explicitAddress, PostalLocation location, string? postalCode) =>
+        !string.IsNullOrWhiteSpace(explicitAddress)
+            ? explicitAddress.Trim()
+            : string.Join(", ",
+                new[] { location.City, location.District, location.State, location.Country, postalCode?.Trim() }
+                    .Where(x => !string.IsNullOrWhiteSpace(x))
+                    .Distinct(StringComparer.OrdinalIgnoreCase));
+
     // Resolve the tenant from the current active Admin record rather than trusting
     // an unverified or outdated HospitalId claim alone.
     private async Task<int> GetAuthorizedHospitalIdAsync()
@@ -160,7 +168,7 @@ public class BranchController : ControllerBase
             Name = dto.Name,
             Phone = dto.Phone,
             Email = dto.Email,
-            Address = dto.Address,
+            Address = ResolveBranchAddress(dto.Address, location!, dto.PostalCode),
             City = location!.City,
             District = location.District,
             State = location.State,
@@ -229,7 +237,7 @@ public class BranchController : ControllerBase
         branch.Name = dto.Name;
         branch.Phone = dto.Phone;
         branch.Email = dto.Email;
-        branch.Address = dto.Address;
+        branch.Address = ResolveBranchAddress(dto.Address, location!, dto.PostalCode);
         branch.City = location!.City;
         branch.District = location.District;
         branch.State = location.State;

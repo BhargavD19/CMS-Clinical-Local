@@ -302,6 +302,25 @@ public class ClinicController : ControllerBase
         clinic.PostalCode = dto.PostalCode?.Trim();
         clinic.IsActive = dto.IsActive;
 
+        // Keep Main Branch address in sync when it has not been customized separately.
+        var mainBranch = await _context.Branches
+            .Where(x => x.HospitalId == clinic.Id)
+            .OrderBy(x => x.Id)
+            .FirstOrDefaultAsync();
+        if (mainBranch != null && string.IsNullOrWhiteSpace(mainBranch.Address))
+        {
+            mainBranch.Address = clinic.Address;
+            mainBranch.City = clinic.City;
+            mainBranch.State = clinic.State;
+            mainBranch.District = clinic.District;
+            mainBranch.Country = clinic.Country;
+            mainBranch.PostalCode = clinic.PostalCode;
+            if (string.IsNullOrWhiteSpace(mainBranch.Phone))
+                mainBranch.Phone = clinic.Phone;
+            if (string.IsNullOrWhiteSpace(mainBranch.Email))
+                mainBranch.Email = clinic.Email;
+        }
+
         await _context.SaveChangesAsync();
         return Ok(new { message = "Clinic updated successfully.", clinicId = clinic.Id });
     }

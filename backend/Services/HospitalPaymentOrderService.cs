@@ -65,13 +65,104 @@ public sealed class HospitalPaymentOrderService
             return new BadRequestObjectResult(new { message = "Valid appointment context and stable idempotency key required." });
 
         var bills = await _db.Billings.AsNoTracking()
-            .Where(x => x.HospitalId == hospitalId && x.PatientId == patientId &&
-                x.AppointmentId == appointmentId && x.BillingType == "OP")
+            .Where(x => x.HospitalId == hospitalId && x.AppointmentId == appointmentId &&
+                x.BillingType == "OP")
             .Take(2).ToListAsync(ct);
-        if (bills.Count != 1)
-            return new ConflictObjectResult(new { message = "Unique appointment invoice required." });
 
-        return await CreateCoreAsync(hospitalId, bills[0], null,
+        Billing bill;
+        if (bills.Count == 1)
+        {
+            bill = bills[0];
+            if (bill.PatientId != patientId)
+                return new ConflictObjectResult(new { message = "Unique appointment invoice required." });
+        }
+        else if (bills.Count == 0)
+        {
+            // Legacy/online bookings without an OP invoice get one atomic OP bill under a serializable lock.
+            await using var billCreationTx = await _db.Database.BeginTransactionAsync(
+                IsolationLevel.Serializable, ct);
+
+            var lockedAppointment = await _db.Appointments
+                .FromSqlInterpolated($"SELECT * FROM [Appointments] WITH (UPDLOCK, HOLDLOCK) WHERE [Id] = {appointmentId} AND [HospitalId] = {hospitalId}")
+                .SingleOrDefaultAsync(ct);
+
+            if (lockedAppointment == null ||
+                lockedAppointment.PatientId != patientId ||
+                lockedAppointment.BranchId is not > 0 ||
+                string.Equals(lockedAppointment.PaymentStatus, "Paid", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(lockedAppointment.Status, "Cancelled", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(lockedAppointment.Status, "Canceled", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(lockedAppointment.Status, "Completed", StringComparison.OrdinalIgnoreCase))
+            {
+                return new ConflictObjectResult(new { message = "Appointment is not eligible for a new online payment." });
+            }
+
+            var recheckedBills = await _db.Billings.AsNoTracking()
+                .Where(x => x.HospitalId == hospitalId && x.AppointmentId == appointmentId &&
+                    x.BillingType == "OP")
+                .Take(2).ToListAsync(ct);
+
+            if (recheckedBills.Count > 1)
+                return new ConflictObjectResult(new { message = "Unique appointment invoice required." });
+
+            if (recheckedBills.Count == 1)
+            {
+                bill = recheckedBills[0];
+                if (bill.PatientId != patientId)
+                    return new ConflictObjectResult(new { message = "Unique appointment invoice required." });
+                await billCreationTx.CommitAsync(ct);
+                _db.Entry(lockedAppointment).State = EntityState.Detached;
+            }
+            else
+            {
+                var consultationFee = lockedAppointment.ConsultationFee > 0m
+                    ? lockedAppointment.ConsultationFee
+                    : await _db.Doctors.AsNoTracking()
+                        .Where(d => d.Id == lockedAppointment.DoctorId && d.HospitalId == hospitalId)
+                        .Select(d => d.Fees)
+                        .FirstOrDefaultAsync(ct);
+
+                if (consultationFee <= 0m || decimal.Round(consultationFee, 2) != consultationFee)
+                    return new BadRequestObjectResult(new { message = "Appointment consultation fee must be greater than zero." });
+
+                bill = new Billing
+                {
+                    AppointmentId = lockedAppointment.Id,
+                    PatientId = patientId,
+                    DoctorId = lockedAppointment.DoctorId,
+                    HospitalId = hospitalId,
+                    BranchId = lockedAppointment.BranchId,
+                    BillingType = "OP",
+                    ConsultationCharge = consultationFee,
+                    LabCharge = 0m,
+                    MedicineCharge = 0m,
+                    SubTotal = consultationFee,
+                    Discount = 0m,
+                    TaxableAmount = consultationFee,
+                    GstPercentage = 0m,
+                    GstAmount = 0m,
+                    TaxType = "None",
+                    TotalAmount = consultationFee,
+                    PaymentMode = "Cashfree",
+                    Status = "Pending",
+                    CreatedAt = DateTime.UtcNow
+                };
+
+                _db.Billings.Add(bill);
+                await _db.SaveChangesAsync(ct);
+                bill.InvoiceNumber = $"BILL-{bill.Id}";
+                await _db.SaveChangesAsync(ct);
+                await billCreationTx.CommitAsync(ct);
+                _db.Entry(lockedAppointment).State = EntityState.Detached;
+                _db.Entry(bill).State = EntityState.Detached;
+            }
+        }
+        else
+        {
+            return new ConflictObjectResult(new { message = "Unique appointment invoice required." });
+        }
+
+        return await CreateCoreAsync(hospitalId, bill, null,
             idempotencyKey, false, null, null, ct, appointmentId);
     }
 
@@ -257,11 +348,15 @@ public sealed class HospitalPaymentOrderService
                         x.Status != "Cancelled" && x.Status != "Canceled", ct))
                     return new ConflictObjectResult(new { message = "Appointment invoice context mismatch." });
 
-                if (string.IsNullOrWhiteSpace(merchant.ProviderMerchantAccountId) ||
+                var isLiveMode = PaymentModePolicy.IsLiveMode(merchant.Mode);
+                var expectedMerchantAccount = merchant.ProviderMerchantAccountId;
+                if ((isLiveMode && string.IsNullOrWhiteSpace(expectedMerchantAccount)) ||
                     !await _db.HospitalMerchantSettings.AsNoTracking().AnyAsync(x =>
                         x.HospitalId == hospitalId && x.Provider == "Cashfree" &&
                         x.Mode == merchant.Mode && x.IsEnabled && x.IsCredentialVerified &&
-                        x.ProviderMerchantAccountId == merchant.ProviderMerchantAccountId &&
+                        (expectedMerchantAccount == null
+                            ? x.ProviderMerchantAccountId == null
+                            : x.ProviderMerchantAccountId == expectedMerchantAccount) &&
                         (x.Mode == "Test" || x.KycStatus == "Approved"), ct))
                     return new ConflictObjectResult(new { message = "Appointment merchant context requires verification." });
 
@@ -283,6 +378,7 @@ public sealed class HospitalPaymentOrderService
 
                 if (previous != null)
                 {
+                    var expectedAttemptAccount = merchant.ProviderMerchantAccountId;
                     if (appointmentId.HasValue &&
                         !await _db.PatientAppointmentPayments.AsNoTracking().AnyAsync(x =>
                             x.AppointmentId == appointmentId && x.PatientId == bill.PatientId &&
@@ -290,7 +386,9 @@ public sealed class HospitalPaymentOrderService
                             x.HospitalLocalOrderId == previous.LocalOrderId &&
                             x.Provider == "Cashfree" && x.Mode == merchant.Mode &&
                             x.CashfreeCredentialId == previous.CashfreeCredentialId &&
-                            x.ProviderMerchantAccountId == merchant.ProviderMerchantAccountId, ct))
+                            (expectedAttemptAccount == null
+                                ? x.ProviderMerchantAccountId == null
+                                : x.ProviderMerchantAccountId == expectedAttemptAccount), ct))
                         return new ConflictObjectResult(new { message = "Existing appointment payment requires reconciliation." });
 
                     return ReuseExistingOrder(

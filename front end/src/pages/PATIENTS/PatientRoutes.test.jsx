@@ -2,7 +2,9 @@ import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { PATIENT_PORTAL_OP_BILLS_KEY } from "../../utils/billingRevenue";
-import { findPatientBookingConflict, PatientBillsPage } from "./PatientRoutes";
+import { ToastProvider } from "../../components/ToastProvider";
+import { findPatientBookingConflict, PatientAppointmentPayment, PatientBillsPage, PatientBookingWizardPage } from "./PatientRoutes";
+import * as paymentApi from "../../utils/paymentApi";
 
 describe("findPatientBookingConflict", () => {
   it("blocks a new booking when the patient already has an active appointment", () => {
@@ -125,5 +127,190 @@ describe("PatientBillsPage", () => {
     expect(JSON.parse(options.body)).toEqual({ amount: 500, paymentMode: 'UPI' });
     await waitFor(() => expect(screen.getByRole('button', { name: /^pay$/i })).toBeEnabled());
     expect(screen.getByText(/pending.*₹500/i)).toBeInTheDocument();
+  });
+});
+
+describe("PatientBookingWizardPage", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("displays resolved branch address from structured fields or clinicAddress fallback instead of Location details unavailable", async () => {
+    global.fetch = jest.fn(async (url) => {
+      if (String(url).includes("/patient-portal/branches")) {
+        return {
+          ok: true,
+          json: async () => [
+            {
+              branchId: 1,
+              branchName: "Main Branch",
+              address: null,
+              city: "Guntur",
+              state: "Andhra Pradesh",
+              postalCode: "522006",
+            },
+            {
+              branchId: 2,
+              branchName: "City Annex",
+              address: null,
+              clinicAddress: "1-12, Main Road, Vizianagaram",
+            },
+          ],
+        };
+      }
+      return { ok: true, json: async () => [] };
+    });
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <PatientBookingWizardPage patient={{ id: 3012, name: "Deepika Sai" }} visits={[]} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("Guntur, Andhra Pradesh, 522006")).toBeInTheDocument();
+    expect(screen.getByText("1-12, Main Road, Vizianagaram")).toBeInTheDocument();
+    expect(screen.queryByText("Location details unavailable")).not.toBeInTheDocument();
+  });
+});
+
+describe("PatientBillsPage API endpoints", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("loads patient bills using patient-portal endpoints and never calls staff-only Billing/op, Billing/lab, or Billing/pharmacy", async () => {
+    localStorage.setItem("patientId", "3012");
+    global.fetch = jest.fn(async (url) => {
+      const text = String(url);
+      if (text.includes("/api/Billing/op") || text.includes("/api/Billing/lab") || text.includes("/api/Billing/pharmacy")) {
+        return { ok: false, status: 403, json: async () => ({ message: "Forbidden" }) };
+      }
+      if (text.includes("/api/patient-portal/bills")) {
+        return {
+          ok: true,
+          json: async () => [
+            { billId: 5017, billNumber: "BILL-5017", patientId: 3012, billingType: "OP", totalAmount: 500, status: "Pending" },
+          ],
+        };
+      }
+      return { ok: true, json: async () => [] };
+    });
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <PatientBillsPage bills={[]} patient={{ id: 3012, name: "Deepika Sai" }} visits={[]} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("BILL-5017")).toBeInTheDocument();
+    const calledUrls = global.fetch.mock.calls.map(([url]) => String(url));
+    expect(calledUrls.some((url) => url.includes("/api/patient-portal/bills"))).toBe(true);
+    expect(calledUrls.some((url) => /\/api\/Billing\/(op|lab|pharmacy)/i.test(url))).toBe(false);
+  });
+});
+
+describe("PatientAppointmentPayment", () => {
+  beforeEach(() => {
+    if (!globalThis.crypto) globalThis.crypto = {};
+    if (!globalThis.crypto.randomUUID) {
+      globalThis.crypto.randomUUID = () => "44444444-4444-4444-8444-444444444444";
+    }
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    sessionStorage.clear();
+  });
+
+  it("shows Pay online without Refresh payment status and auto-updates status after payment completion", async () => {
+    let verifiedOnGateway = false;
+    const onRefresh = jest.fn().mockResolvedValue(undefined);
+    jest.spyOn(paymentApi, "fetchPatientAppointmentPaymentStatus").mockImplementation(async () => {
+      if (!verifiedOnGateway) {
+        return {
+          appointmentId: 4016,
+          appointmentStatus: "Pending",
+          paymentStatus: "Pending",
+          outstandingAmount: 500,
+          mode: "Test",
+          hasConfirmedCashfreeAllocation: false,
+          isAllocated: false,
+          allocationStatus: "Pending",
+          paymentAttempts: [{ id: 12, status: "Pending", localOrderId: "ord-4016" }],
+        };
+      }
+      return {
+        appointmentId: 4016,
+        appointmentStatus: "Confirmed",
+        paymentStatus: "Paid",
+        outstandingAmount: 0,
+        mode: "Test",
+        hasConfirmedCashfreeAllocation: true,
+        isAllocated: true,
+        allocationStatus: "Allocated",
+        statusSource: "GatewayVerified",
+        paymentAttempts: [{ id: 12, status: "Captured", localOrderId: "ord-4016", paymentConfirmed: true }],
+      };
+    });
+    jest.spyOn(paymentApi, "createPatientAppointmentPaymentOrder").mockResolvedValue({
+      localOrderId: "ord-4016",
+      paymentSessionId: "session_test",
+      mode: "Test",
+    });
+    const verifySpy = jest.spyOn(paymentApi, "verifyPatientAppointmentPayment").mockImplementation(async () => {
+      verifiedOnGateway = true;
+      return {
+        appointmentId: 4016,
+        appointmentStatus: "Confirmed",
+        paymentStatus: "Paid",
+        outstandingAmount: 0,
+        mode: "Test",
+        hasConfirmedCashfreeAllocation: true,
+        isAllocated: true,
+        allocationStatus: "Allocated",
+        statusSource: "GatewayVerified",
+      };
+    });
+    jest.spyOn(paymentApi, "runVerifiedCheckout").mockImplementation(async ({ verify }) => verify({}));
+
+    render(<PatientAppointmentPayment appointmentId={4016} onRefresh={onRefresh} />);
+
+    const payButton = await screen.findByRole("button", { name: "Pay online" });
+    expect(screen.queryByRole("button", { name: /Refresh payment status/i })).not.toBeInTheDocument();
+
+    fireEvent.click(payButton);
+
+    await waitFor(() => {
+      expect(verifySpy).toHaveBeenCalledWith(4016, { localOrderId: "ord-4016" });
+    });
+    expect(await screen.findByText("Payment confirmed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Paid" })).toBeDisabled();
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+  });
+
+  it("auto-updates payment status on initial mount when gateway payment was already captured and reconciled", async () => {
+    const onRefresh = jest.fn().mockResolvedValue(undefined);
+    jest.spyOn(paymentApi, "fetchPatientAppointmentPaymentStatus").mockResolvedValue({
+      appointmentId: 4016,
+      appointmentStatus: "Confirmed",
+      paymentStatus: "Paid",
+      outstandingAmount: 0,
+      mode: "Test",
+      hasConfirmedCashfreeAllocation: true,
+      isAllocated: true,
+      allocationStatus: "Allocated",
+      statusSource: "GatewayVerified",
+    });
+
+    render(<PatientAppointmentPayment appointmentId={4016} onRefresh={onRefresh} />);
+
+    expect(await screen.findByText("Payment confirmed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Paid" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Refresh payment status/i })).not.toBeInTheDocument();
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
   });
 });

@@ -2220,7 +2220,7 @@ public class AppDbContext
                 "[HospitalId] > 0 AND [PatientId] > 0 AND [AppointmentId] > 0 AND " +
                 "[BranchId] IS NOT NULL AND [BranchId] > 0 AND [BillingId] IS NOT NULL AND [BillingId] > 0 AND " +
                 "[Mode] IN ('Test', 'Live') AND [Currency] = 'INR' AND [Amount] > 0 AND " +
-                "[ProviderMerchantAccountId] IS NOT NULL AND LEN([ProviderMerchantAccountId]) > 0 AND " +
+                "([Mode] = 'Test' OR ([ProviderMerchantAccountId] IS NOT NULL AND LEN([ProviderMerchantAccountId]) > 0)) AND " +
                 "[RazorpayCredentialId] IS NULL AND [RazorpayOrderId] IS NULL AND [RazorpayPaymentId] IS NULL)"));
             entity.ToTable(t => t.HasCheckConstraint("CK_PatientAppointmentPayment_Verification",
                 "([MerchantIdentityVerified] = 0 OR [MerchantIdentityVerifiedAtUtc] IS NOT NULL) AND " +

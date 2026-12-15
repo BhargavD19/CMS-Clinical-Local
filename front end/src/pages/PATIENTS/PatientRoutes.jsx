@@ -9,10 +9,14 @@ import {
 } from "lucide-react";
 import { useToast } from "../../components/ToastProvider";
 import PatientDashboard from "./PatientDashboard";
-import { createPatientAppointmentPaymentOrder, fetchPatientAppointmentPaymentStatus } from '../../utils/paymentApi';
-import { runVerifiedCheckout } from '../../utils/paymentApi';
-import { unwrapPaymentData } from '../../utils/paymentApi';
-import { apiUrl, assetUrl, patientApiUrl, PATIENT_API, BILLING_API_PATHS } from "../../config/api";
+import {
+  createPatientAppointmentPaymentOrder,
+  fetchPatientAppointmentPaymentStatus,
+  runVerifiedCheckout,
+  unwrapPaymentData,
+  verifyPatientAppointmentPayment,
+} from '../../utils/paymentApi';
+import { apiUrl, assetUrl, patientApiUrl, PATIENT_API } from "../../config/api";
 import { validateMobile, validateName, validateStrongPassword } from "../../utils/validation";
 import { formatIndianCurrency, formatTitleCase } from "../../utils/format";
 import {
@@ -245,8 +249,6 @@ const getPrescriptionDisplayKey = (prescription = {}) => {
   ].map((value) => String(value || "").trim().toLowerCase()).join("|");
 };
 
-const PATIENT_PORTAL_BILLING_TYPES = ["op", "lab", "pharmacy"];
-
 const normalizePortalBillingType = (type = "") => {
   const normalized = String(type || "").trim().toLowerCase();
   if (normalized.includes("pharmacy") || normalized.includes("medicine")) return "pharmacy";
@@ -303,34 +305,9 @@ const fetchPatientPortalBillingRows = async ({ headers = {}, cache = "no-store",
   }); });
 };
 
-const fetchPatientBillingPageRows = async ({ headers = {}, cache = "no-store" } = {}) => {
-  const patientId = localStorage.getItem("patientId") || sessionStorage.getItem("patientId");
-  if (!patientId) return [];
-  const results = await Promise.allSettled(BILLING_API_PATHS.map(async (path) => {
-    const response = await fetch(apiUrl(withQueryParams(path,{patientId})),{headers,cache});
-    if (!response.ok) throw new Error("Billing source unavailable: " + response.status);
-    const rows = parsePatientBillRows(await response.json()) || [];
-    return rows.filter(bill => String(readFirst(bill,["patientId","PatientId","patient.id","patient.Id"])) === String(patientId)).map(bill => ({
-      ...bill,
-      id: readFirst(bill,["id","Id","billId","BillId","billingId","BillingId"]),
-      patientId,
-      appointmentId: readFirst(bill,["appointmentId","AppointmentId","appointment.id"]),
-      invoiceNo: readFirst(bill,["invoiceNo","InvoiceNo","invoiceNumber","InvoiceNumber","billNumber","BillNumber"]),
-      billingType: bill.billingType || bill.BillingType || path.split("/").pop(),
-      invoiceType: bill.invoiceType || bill.InvoiceType || path.split("/").pop(),
-      createdAt: bill.createdAt || bill.CreatedAt || bill.billDate || bill.BillDate,
-      totalAmount: bill.netAmount ?? bill.NetAmount ?? bill.totalAmount ?? bill.TotalAmount,
-      __sourcePath:path,
-    }));
-  }));
-  return results.flatMap(result => result.status === "fulfilled" ? result.value : []);
-};
 const fetchAllPatientPortalBillingRows = async ({ headers = {}, cache = "no-store" } = {}) => {
-  const groups = await Promise.all([
-    ...["", ...PATIENT_PORTAL_BILLING_TYPES].map(billingType => fetchPatientPortalBillingRows({headers,cache,billingType}).catch(() => [])),
-    fetchPatientBillingPageRows({headers,cache}).catch(() => []),
-  ]);
-  return dedupeBillsByInvoice(groups.flat());
+  const rows = await fetchPatientPortalBillingRows({ headers, cache, billingType: "" }).catch(() => []);
+  return dedupeBillsByInvoice(rows);
 };
 
 const dedupeBillsByInvoice = (bills = []) => {
@@ -1326,14 +1303,16 @@ function PatientRoutes() {
     }
   }, []);
 
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
+  const hasLoadedInitialDataRef = useRef(false);
 
   useEffect(() => {
-    if (location.pathname.startsWith('/patient/bills') || location.pathname.startsWith('/patient/billing')) {
+    if (
+      hasLoadedInitialDataRef.current &&
+      (location.pathname.startsWith('/patient/bills') || location.pathname.startsWith('/patient/billing'))
+    ) {
       return;
     }
+    hasLoadedInitialDataRef.current = true;
     fetchData();
   }, [location.pathname, fetchData]);
 
@@ -1388,46 +1367,170 @@ function PatientPageShell({ title, subtitle, action, children }) {
 }
 
 
-function PatientAppointmentPayment({ appointmentId, onRefresh }) {
+const hasPendingPaymentAttempt = (value) => {
+  const data = value?.payment ?? value;
+  if (data?.awaitingPayment) return true;
+  const attempts = Array.isArray(data?.paymentAttempts) ? data.paymentAttempts : [];
+  return attempts.some((attempt) =>
+    ['creating', 'pending'].includes(String(attempt?.status || '').toLowerCase())
+  );
+};
+
+export function PatientAppointmentPayment({ appointmentId, onRefresh }) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState(null);
   const [error, setError] = useState('');
+  const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
   const lock = useRef(false);
+  const notifiedPaidRef = useRef(false);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+
+  const applyPaymentStatus = useCallback(async (rawValue, { notifyOnGatewaySync = false } = {}) => {
+    const value = unwrapPaymentData(rawValue);
+    if (value?.success === false || value?.isSuccess === false) {
+      throw new Error(value.message || 'Payment status could not be confirmed.');
+    }
+    setStatus(value);
+    if (patientPaymentIsPaid(value)) {
+      if (appointmentId) sessionStorage.removeItem('patient-payment-attempt-' + appointmentId);
+      setAwaitingConfirmation(false);
+      setError('');
+      if (!notifiedPaidRef.current && (notifyOnGatewaySync || value?.statusSource === 'GatewayVerified')) {
+        notifiedPaidRef.current = true;
+        if (onRefreshRef.current) await onRefreshRef.current();
+      } else {
+        notifiedPaidRef.current = true;
+      }
+    }
+    return value;
+  }, [appointmentId]);
+
   useEffect(() => {
     let active = true;
-    setStatus(null); setError('');
-    if (appointmentId) fetchPatientAppointmentPaymentStatus(appointmentId).then(value => { if (active) setStatus(unwrapPaymentData(value)); }).catch(failure => { if (active) setError(failure.message); });
+    notifiedPaidRef.current = false;
+    setStatus(null);
+    setError('');
+    setAwaitingConfirmation(false);
+    if (appointmentId) {
+      fetchPatientAppointmentPaymentStatus(appointmentId)
+        .then((value) => {
+          if (active) return applyPaymentStatus(value);
+          return null;
+        })
+        .catch((failure) => {
+          if (active) setError(failure.message);
+        });
+    }
     return () => { active = false; };
-  }, [appointmentId]);
-  const refresh = async () => {
-    const value = unwrapPaymentData(await fetchPatientAppointmentPaymentStatus(appointmentId));
-    if (value?.success === false || value?.isSuccess === false) throw new Error(value.message || 'Payment status could not be confirmed.');
-    setStatus(value); return value;
-  };
-  const run = async pay => {
-    if (lock.current || !appointmentId) return;
-    lock.current = true; setBusy(true); setError('');
-    try {
-      const current = await refresh();
-      if (patientPaymentIsPaid(current)) { sessionStorage.removeItem('patient-payment-attempt-' + appointmentId); if (onRefresh) await onRefresh(); return; }
-      if (pay && !patientPaymentIsPaid(current)) {
-        const storageKey = 'patient-payment-attempt-' + appointmentId;
-        let key = sessionStorage.getItem(storageKey);
-        if (!key) { key = crypto.randomUUID(); sessionStorage.setItem(storageKey, key); }
-        const order = await createPatientAppointmentPaymentOrder(appointmentId, key);
-        await runVerifiedCheckout({ response: order, verify: refresh });
-        const verified = await refresh();
-        if (patientPaymentIsPaid(verified)) { sessionStorage.removeItem(storageKey); if (onRefresh) await onRefresh(); }
-        else setError('Payment confirmation or invoice allocation is pending. Refresh status before trying again.');
-      }
-    } catch (failure) { setError(failure.message || 'Unable to complete payment.'); }
-    finally { lock.current = false; setBusy(false); }
-  };
+  }, [appointmentId, applyPaymentStatus]);
+
   const paid = patientPaymentIsPaid(status);
+  const shouldPoll = Boolean(appointmentId) && !paid && (awaitingConfirmation || hasPendingPaymentAttempt(status));
+
+  useEffect(() => {
+    if (!shouldPoll) return undefined;
+    let active = true;
+    let ticks = 0;
+    const timer = window.setInterval(async () => {
+      if (!active || lock.current) return;
+      ticks += 1;
+      try {
+        const next = await fetchPatientAppointmentPaymentStatus(appointmentId);
+        if (!active) return;
+        const applied = await applyPaymentStatus(next, { notifyOnGatewaySync: true });
+        if (patientPaymentIsPaid(applied) || ticks >= 50) {
+          window.clearInterval(timer);
+          if (active && !patientPaymentIsPaid(applied)) setAwaitingConfirmation(false);
+        }
+      } catch {
+        // Keep silent during background polling; explicit action reports errors.
+      }
+    }, 3500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [appointmentId, applyPaymentStatus, shouldPoll]);
+
+  const verifyAfterCheckout = async (localOrderId) => {
+    let latest = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1500));
+      try {
+        latest = await verifyPatientAppointmentPayment(
+          appointmentId,
+          localOrderId ? { localOrderId } : {}
+        );
+      } catch (verifyErr) {
+        if (attempt === 0) {
+          latest = await fetchPatientAppointmentPaymentStatus(appointmentId);
+        } else {
+          throw verifyErr;
+        }
+      }
+      const applied = await applyPaymentStatus(latest, { notifyOnGatewaySync: true });
+      if (patientPaymentIsPaid(applied)) return applied;
+    }
+    return unwrapPaymentData(latest);
+  };
+
+  const payOnline = async () => {
+    if (lock.current || !appointmentId) return;
+    lock.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const current = await applyPaymentStatus(
+        await fetchPatientAppointmentPaymentStatus(appointmentId),
+        { notifyOnGatewaySync: true }
+      );
+      if (patientPaymentIsPaid(current)) return;
+
+      const storageKey = 'patient-payment-attempt-' + appointmentId;
+      let key = sessionStorage.getItem(storageKey);
+      if (!key) {
+        key = typeof globalThis.crypto?.randomUUID === 'function'
+          ? globalThis.crypto.randomUUID()
+          : `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+        sessionStorage.setItem(storageKey, key);
+      }
+      const order = await createPatientAppointmentPaymentOrder(appointmentId, key);
+      const unwrappedOrder = unwrapPaymentData(order);
+      const localOrderId = unwrappedOrder?.localOrderId || order?.localOrderId;
+      await runVerifiedCheckout({
+        response: order,
+        verify: () => verifyAfterCheckout(localOrderId),
+      });
+      const verified = await applyPaymentStatus(
+        await fetchPatientAppointmentPaymentStatus(appointmentId),
+        { notifyOnGatewaySync: true }
+      );
+      if (!patientPaymentIsPaid(verified)) {
+        setAwaitingConfirmation(true);
+      }
+    } catch (failure) {
+      try {
+        const reconciled = await applyPaymentStatus(
+          await fetchPatientAppointmentPaymentStatus(appointmentId),
+          { notifyOnGatewaySync: true }
+        );
+        if (patientPaymentIsPaid(reconciled)) return;
+      } catch {
+        // Keep original checkout failure message if fallback status check also fails.
+      }
+      setError(failure.message || 'Unable to complete payment.');
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  };
+
   return <section className="patient-cashfree-card" aria-label="Appointment payment">
-    <div><span className="patient-cashfree-eyebrow">SECURE APPOINTMENT PAYMENT</span><h3>{paid ? 'Payment confirmed' : 'Consultation payment'}</h3><p>Pay through Cashfree and track invoice allocation.</p></div>
-    {status && <div className="patient-cashfree-status"><strong>{status.paymentStatus || status.status || 'Pending confirmation'}</strong><span>{status.mode || status.paymentMode || 'Merchant environment'}</span>{status.outstandingAmount != null && <span>Amount due: {formatIndianCurrency(status.outstandingAmount)}</span>}<span>{status.allocationStatus || (status.isAllocated === true ? 'Allocated to invoice' : '')}</span></div>}
-    <div className="pd-appointment-actions"><button className="pd-action-btn pd-action-btn--primary" type="button" disabled={busy || paid || !appointmentId} onClick={() => run(true)}>{busy ? 'Checking payment...' : paid ? 'Paid' : 'Pay with Cashfree'}</button><button className="pd-action-btn pd-action-btn--secondary" type="button" disabled={busy || !appointmentId} onClick={() => run(false)}>Refresh payment status</button></div>
+    <div><span className="patient-cashfree-eyebrow">SECURE APPOINTMENT PAYMENT</span><h3>{paid ? 'Payment confirmed' : 'Consultation payment'}</h3><p>Pay online and track invoice allocation.</p></div>
+    {status && <div className="patient-cashfree-status"><strong>{paid ? 'Paid' : (status.paymentStatus || status.status || 'Pending confirmation')}</strong><span>{status.mode || status.paymentMode || 'Merchant environment'}</span>{!paid && status.outstandingAmount != null && <span>Amount due: {formatIndianCurrency(status.outstandingAmount)}</span>}<span>{status.allocationStatus || (status.isAllocated === true ? 'Allocated to invoice' : '')}</span></div>}
+    {!paid && awaitingConfirmation && !error && <p role="status">Confirming payment automatically...</p>}
+    <div className="pd-appointment-actions"><button className="pd-action-btn pd-action-btn--primary" type="button" disabled={busy || paid || !appointmentId} onClick={payOnline}>{busy ? 'Checking payment...' : paid ? 'Paid' : 'Pay online'}</button></div>
     {error && <p role="alert">{error}</p>}
   </section>;
 }
@@ -1502,7 +1605,18 @@ function PatientAppointmentsPage({ visits = [], onRefresh }) {
         })
         .catch(() => {});
     }
-    setSelectedAppointment(rows[0] || null);
+    setSelectedAppointment((previous) => {
+      if (!rows.length) return null;
+      if (previous) {
+        const previousKeys = getAppointmentKeys(previous);
+        const refreshed = rows.find((visit) => {
+          const visitKeys = getAppointmentKeys(visit);
+          return visitKeys.some((key) => previousKeys.includes(key));
+        });
+        if (refreshed) return refreshed;
+      }
+      return rows[0];
+    });
   }, [rows, appointmentIdQuery]);
 
   const getApiHeaders = () => {
@@ -1919,7 +2033,7 @@ const validateMedicalVisitReason = (value = "") => {
   if (invalidWords.length) return "Reason for visit must contain body part, symptom, or disease only.";
   return "";
 };
-function PatientBookingWizardPage({ patient = null, visits = [], onRefresh }) {
+export function PatientBookingWizardPage({ patient = null, visits = [], onRefresh }) {
   const toast = useToast();
   const navigate = useNavigate();
   const [step, setStep] = useState(1);
@@ -2070,16 +2184,24 @@ function PatientBookingWizardPage({ patient = null, visits = [], onRefresh }) {
         const branchesRes = await fetch(branchesUrl, { headers }).catch(() => null);
         const branchesData = branchesRes?.ok ? await branchesRes.json().catch(() => null) : null;
         const branchList = parseApiList(branchesData);
-        setBranches(branchList.map((b) => ({
-          ...b,
-          id: b.branchId || b.id,
-          name: b.branchName || b.name || 'Branch',
-          branchName: b.branchName || b.name || 'Branch',
-          clinicName: b.clinicName || b.hospitalName || b.clinic?.name || b.hospital?.name || '',
-          hospitalName: b.hospitalName || b.clinicName || b.hospital?.name || b.clinic?.name || '',
-          address: b.address || '',
-          phone: b.phone || '',
-        })));
+        setBranches(branchList.map((b) => {
+          const fallbackParts = [b.city, b.district, b.state, b.country, b.postalCode]
+            .map((part) => String(part || '').trim())
+            .filter(Boolean);
+          const resolvedAddress = String(
+            b.address || b.Address || fallbackParts.join(', ') || b.clinicAddress || b.hospitalAddress || ''
+          ).trim();
+          return {
+            ...b,
+            id: b.branchId || b.id,
+            name: b.branchName || b.name || 'Branch',
+            branchName: b.branchName || b.name || 'Branch',
+            clinicName: b.clinicName || b.hospitalName || b.clinic?.name || b.hospital?.name || '',
+            hospitalName: b.hospitalName || b.clinicName || b.hospital?.name || b.clinic?.name || '',
+            address: resolvedAddress,
+            phone: b.phone || '',
+          };
+        }));
       } catch (err) {
         // Silently fail
       } finally {
@@ -5035,7 +5157,7 @@ export function PatientBillsPage({ bills = [], patient = null, visits = [] }) {
     if (!invoiceId) return record;
     let merged = record;
     const patientId = authenticatedPatientId;
-    const paths = [getBillDetailUrl(invoiceId,record), withQueryParams(apiUrl("Billing/" + encodeURIComponent(invoiceId)),{patientId,billingType:normalizePortalBillingType(billTypeLabel(record))})];
+    const paths = [getBillDetailUrl(invoiceId,record)];
     for (const path of paths) {
       const response = await fetch(path,{headers:getApiHeaders(),cache:'no-store'}).catch(()=>null);
       // A denied Billing request never retries using a staff/admin session.

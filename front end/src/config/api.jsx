@@ -1,4 +1,4 @@
-const DEFAULT_API_BASE_URL ="https://lan-employer-headlines-munich.trycloudflare.com";
+const DEFAULT_API_BASE_URL ="https://agencies-constitutional-automobile-subtle.trycloudflare.com";
 const DEFAULT_API_ASSET_BASE_URL = DEFAULT_API_BASE_URL;
 export const CMS_GLOBAL_SETTINGS_KEY = "cms_global_settings";
 
@@ -1331,6 +1331,12 @@ export const PAYMENT_API_CONTRACTS = {
     "required": [
       "idempotencyKey"
     ]
+  },
+  "POST patient/appointments/{appointmentId}/payment-verify": {
+    "method": "POST",
+    "path": "patient/appointments/{appointmentId}/payment-verify",
+    "auth": "patient",
+    "query": []
   },
   "POST hospital-payments/refunds/reconcile": {
     "method": "POST",
