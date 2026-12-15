@@ -45,9 +45,7 @@ public sealed class HospitalCashfreeGatewayService
         {
             var m = await _db.HospitalMerchantSettings.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.HospitalId == hospitalId, ct);
-            if (m == null || m.Provider != "Cashfree" || !m.IsEnabled || !m.IsCredentialVerified || m.Mode != mode ||
-                (mode == "Live" && (m.KycStatus != "Approved" ||
-                string.IsNullOrWhiteSpace(m.ProviderMerchantAccountId))))
+            if (m == null || m.Provider != "Cashfree" || !m.IsEnabled || !m.IsCredentialVerified || m.Mode != mode)
                 throw new InvalidOperationException("Hospital merchant is not enabled for this mode.");
             query = query.Where(x => x.IsActive && x.IsVerified && x.RetiredAt == null);
         }

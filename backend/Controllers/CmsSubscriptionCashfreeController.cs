@@ -317,9 +317,7 @@ public class CmsSubscriptionCashfreeController : ControllerBase
             var settings = await _db.CmsOwnerMerchantSettings.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.Id == 1);
             if (settings == null || settings.Provider != "Cashfree" || !settings.IsEnabled || !settings.IsCredentialVerified ||
-                !PaymentModePolicy.IsValidMode(settings.Mode) ||
-                (settings.Mode == "Live" && (settings.KycStatus != "Approved" ||
-                 string.IsNullOrWhiteSpace(settings.ProviderMerchantAccountId))))
+                !PaymentModePolicy.IsValidMode(settings.Mode))
                 return Conflict(new { message = "CMS owner merchant is not ready." });
             if (!IsFinancialEnvironmentAllowed(settings.Mode))
                 return Conflict(new { message = "Merchant mode does not match the financial database environment." });

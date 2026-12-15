@@ -1030,13 +1030,20 @@ export const PAYMENT_API_CONTRACTS = {
     "fields": [
       "status",
       "providerMerchantAccountId",
-      "notes"
+      "notes",
+      "mode"
     ],
     "required": []
   },
   "GET platform/payment-onboarding/cms-owner": {
     "method": "GET",
     "path": "platform/payment-onboarding/cms-owner",
+    "auth": "superadmin",
+    "query": []
+  },
+  "POST platform/payment-onboarding/cms-owner/submit": {
+    "method": "POST",
+    "path": "platform/payment-onboarding/cms-owner/submit",
     "auth": "superadmin",
     "query": []
   },
@@ -1048,7 +1055,8 @@ export const PAYMENT_API_CONTRACTS = {
     "fields": [
       "status",
       "providerMerchantAccountId",
-      "notes"
+      "notes",
+      "mode"
     ],
     "required": []
   },

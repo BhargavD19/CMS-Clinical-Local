@@ -110,8 +110,7 @@ public sealed class PatientAppointmentPayment
         CashfreeCredentialId is > 0 && HospitalId > 0 && PatientId > 0 &&
         AppointmentId > 0 && BranchId is > 0 && BillingId is > 0 &&
         Mode is ("Test" or "Live") && Currency == "INR" && Amount > 0m &&
-        decimal.Round(Amount, 2) == Amount &&
-        (Mode != "Live" || !string.IsNullOrWhiteSpace(ProviderMerchantAccountId));
+        decimal.Round(Amount, 2) == Amount;
 
     [NotMapped]
     public bool HasVerifiedCapture => HasPinnedContext &&

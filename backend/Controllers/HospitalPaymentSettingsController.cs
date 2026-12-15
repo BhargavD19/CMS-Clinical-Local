@@ -402,9 +402,7 @@ public class HospitalPaymentSettingsController : ControllerBase
             return Conflict(new { message = PaymentModePolicy.GetEnvironmentMismatchMessage(_configuration, dto.Mode, _environment) });
         if (dto.IsEnabled && (active == null || !active.HasStoredCredentials() || hasPendingRotation))
             return Conflict(new { message = "Verified active credentials are required." });
-        if (dto.IsEnabled && dto.Mode == "Live" && (setting.Mode != dto.Mode || setting.KycStatus != "Approved" || string.IsNullOrWhiteSpace(setting.ProviderMerchantAccountId)))
-            return Conflict(new { message = "Live merchant KYC approval is required." });
-        if (setting.Mode != dto.Mode || rotating) ResetKyc(setting);
+        if (rotating && dto.Mode == PaymentModePolicy.LiveMode) ResetKyc(setting);
         var now = DateTime.UtcNow;
         setting.MerchantName = dto.MerchantName.Trim();
         setting.Mode = dto.Mode;

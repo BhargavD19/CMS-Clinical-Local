@@ -149,21 +149,6 @@ public class PaymentMerchantRouter
                 "Cashfree merchant credentials must be verified " +
                 "before accepting new payments.");
         }
-
-        // Preserve the existing Live Mode approval rules.
-        // Test Mode does not require KYC approval.
-
-        if (PaymentModePolicy.IsLiveMode(mode))
-        {
-            if (kycStatus != "Approved" ||
-                string.IsNullOrWhiteSpace(
-                    providerMerchantAccountId))
-            {
-                throw new InvalidOperationException(
-                    "Cashfree Live Mode requires approved " +
-                    "merchant onboarding and a merchant account ID.");
-            }
-        }
     }
 
     // =====================================================

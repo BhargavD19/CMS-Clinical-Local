@@ -205,10 +205,7 @@ public class AppointmentService : IAppointmentService
 
             if (merchant == null || merchant.Provider != "Cashfree" ||
                 !merchant.IsEnabled || !merchant.IsCredentialVerified ||
-                !PaymentModePolicy.IsValidMode(merchant.Mode) ||
-                (PaymentModePolicy.IsLiveMode(merchant.Mode) &&
-                    (merchant.KycStatus != "Approved" ||
-                     string.IsNullOrWhiteSpace(merchant.ProviderMerchantAccountId))))
+                !PaymentModePolicy.IsValidMode(merchant.Mode))
                 throw new InvalidOperationException(
                     "Hospital Cashfree merchant is not eligible for online payments.");
 

@@ -542,4 +542,79 @@ describe('PaymentAdministration (hospital merchant verification)', () => {
       });
     });
   });
+
+  test('allows enabling verified Live mode with optional NotStarted KYC, while still supporting optional CMS onboarding submit/approve refresh', async () => {
+    const initialStagedLive = {
+      exists: true,
+      provider: 'Cashfree',
+      merchantName: 'CMS Owner',
+      mode: 'Test',
+      isEnabled: false,
+      kycStatus: 'NotStarted',
+      credentialConfigured: true,
+      isCredentialVerified: false,
+      environment: 'Development',
+      allowLiveInDevelopment: true,
+      environmentStatus: {
+        environment: 'Development',
+        allowLiveInDevelopment: true,
+        testAllowed: true,
+        liveAllowed: true,
+        liveVerificationAllowed: true,
+      },
+      modes: {
+        test: { mode: 'Test', environmentAllowed: true, credentialConfigured: true, isVerified: false, maskedAppId: '************1111', maskedSecretKey: '********' },
+        live: { mode: 'Live', environmentAllowed: true, credentialConfigured: true, isVerified: true, maskedAppId: '************0111', maskedSecretKey: '********' },
+      },
+    };
+    const afterKycApproved = {
+      ...initialStagedLive,
+      kycStatus: 'Approved',
+      providerMerchantAccountId: 'CF_CMS_LIVE_1',
+    };
+
+    jest.spyOn(api, 'fetchCmsMerchantSettings')
+      .mockResolvedValueOnce(initialStagedLive)
+      .mockResolvedValueOnce(afterKycApproved)
+      .mockResolvedValueOnce({ ...afterKycApproved, mode: 'Live', isEnabled: true });
+    const submitCmsSpy = jest.spyOn(api, 'submitCmsOnboarding').mockResolvedValueOnce({ status: 'Submitted' });
+    const reviewCmsSpy = jest.spyOn(api, 'reviewCmsOnboarding').mockResolvedValueOnce({ kycStatus: 'Approved' });
+    const saveCmsSpy = jest.spyOn(api, 'saveCmsMerchantSettings').mockResolvedValueOnce({ message: 'Merchant updated.', mode: 'Live', isEnabled: true });
+
+    render(
+      <ToastProvider>
+        <PaymentAdministration scope="cms" canEdit />
+      </ToastProvider>
+    );
+
+    fireEvent.click(await screen.findByRole('tab', { name: 'Live (Production)' }));
+    // Live Enabled is unlocked immediately once Live credentials are verified, even when KYC is NotStarted
+    expect(screen.getByRole('option', { name: 'Enabled' })).not.toBeDisabled();
+
+    // Optional onboarding still works and refreshes settings
+    fireEvent.click(screen.getByRole('button', { name: 'Submit CMS Owner profile' }));
+    await waitFor(() => expect(submitCmsSpy).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(screen.getByLabelText('Cashfree merchant account ID'), { target: { value: 'CF_CMS_LIVE_1' } });
+    fireEvent.click(screen.getByLabelText('Confirm this merchant review result'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save onboarding review' }));
+
+    await waitFor(() => expect(reviewCmsSpy).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'Approved',
+      providerMerchantAccountId: 'CF_CMS_LIVE_1',
+      mode: 'Live',
+    })));
+
+    fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'Enabled' } });
+    fireEvent.click(screen.getByLabelText('I confirm enabling Live mode for real-money transactions'));
+    fireEvent.click(screen.getByLabelText('I confirm these merchant payment details'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save merchant settings' }));
+
+    await waitFor(() => expect(saveCmsSpy).toHaveBeenCalledWith({
+      merchantName: 'CMS Owner',
+      mode: 'Live',
+      isEnabled: true,
+      confirmLiveMode: true,
+    }));
+  });
 });
