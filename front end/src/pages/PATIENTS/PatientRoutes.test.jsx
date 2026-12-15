@@ -1,10 +1,15 @@
 import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { PATIENT_PORTAL_OP_BILLS_KEY } from "../../utils/billingRevenue";
+<<<<<<< Updated upstream
 import { ToastProvider } from "../../components/ToastProvider";
 import { findPatientBookingConflict, PatientAppointmentPayment, PatientBillsPage, PatientBookingWizardPage } from "./PatientRoutes";
 import * as paymentApi from "../../utils/paymentApi";
+=======
+import { findPatientBookingConflict, PatientBillsPage } from "./PatientRoutes";
+import PatientRoutes from "./PatientRoutes";
+>>>>>>> Stashed changes
 
 describe("findPatientBookingConflict", () => {
   it("blocks a new booking when the patient already has an active appointment", () => {
@@ -18,6 +23,89 @@ describe("findPatientBookingConflict", () => {
     ];
 
     expect(findPatientBookingConflict(visits, "2026-08-02", "11:00")).toEqual(visits[0]);
+  });
+});
+
+describe("Patient appointment rescheduling", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    global.fetch = jest.fn(async (url, options = {}) => {
+      const requestUrl = new URL(String(url));
+      const path = requestUrl.pathname;
+      const response = (body) => ({ ok: true, json: async () => body });
+
+      if (path.endsWith("/patient-portal/profile")) {
+        return response({ id: 1, patientId: 1, firstName: "Ada" });
+      }
+      if (path.endsWith("/patient-portal/appointments")) {
+        return response([{
+          appointmentId: 41,
+          appointmentNumber: "APT-41",
+          branch: "Central",
+          doctor: "Dr Example",
+          status: "Scheduled",
+          date: "2099-12-30",
+          time: "09:00 AM",
+        }]);
+      }
+      if (path.endsWith("/patient-portal/branches")) {
+        return response([{ branchId: 5, branchName: "Central" }]);
+      }
+      if (path.endsWith("/patient-portal/doctors") && requestUrl.searchParams.has("branchId")) {
+        return response([{ doctorId: 7, doctorName: "Dr Example" }]);
+      }
+      if (path.endsWith("/patient-portal/doctors/7/slots")) {
+        return response([
+          { start: "09:30 AM", status: "Available" },
+          { start: "10:00 AM", status: "Booked" },
+        ]);
+      }
+      if (path.endsWith("/patient-portal/appointments/41/reschedule") && options.method === "PUT") {
+        return response({ message: "Appointment rescheduled successfully." });
+      }
+      return response([]);
+    });
+  });
+
+  it("resolves the appointment IDs, requests branch-specific slots, and submits an available time", async () => {
+    render(
+      <MemoryRouter initialEntries={["/patient/appointments"]}>
+        <Routes>
+          <Route path="/patient/*" element={<PatientRoutes />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Reschedule" }));
+    fireEvent.change(screen.getByLabelText("Select new date"), {
+      target: { value: "31-12-2099" },
+    });
+
+    const availableSlot = await screen.findByRole("button", { name: "09:30 AM" });
+    expect(screen.queryByRole("button", { name: "10:00 AM" })).not.toBeInTheDocument();
+
+    await waitFor(() => {
+      const slotRequest = global.fetch.mock.calls.find(([url]) =>
+        String(url).includes("/patient-portal/doctors/7/slots")
+      );
+      expect(slotRequest).toBeDefined();
+      expect(new URL(String(slotRequest[0])).searchParams.get("branchId")).toBe("5");
+    });
+
+    fireEvent.click(availableSlot);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Reschedule" }));
+
+    await waitFor(() => {
+      const rescheduleRequest = global.fetch.mock.calls.find(([url, options]) =>
+        String(url).endsWith("/patient-portal/appointments/41/reschedule") &&
+        options.method === "PUT"
+      );
+      expect(rescheduleRequest).toBeDefined();
+      expect(JSON.parse(rescheduleRequest[1].body)).toEqual({
+        date: "2099-12-31T00:00:00.000Z",
+        startTime: "09:30 AM",
+      });
+    });
   });
 });
 
