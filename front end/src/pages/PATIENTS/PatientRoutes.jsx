@@ -1662,12 +1662,73 @@ function PatientAppointmentsPage({ visits = [], onRefresh }) {
       setRescheduleError("");
       try {
         const doctor = selectedAppointment.doctor || {};
-        const doctorId = selectedAppointment.doctorId || doctor.doctorId || doctor.id || selectedAppointment.userId;
+        let doctorId =
+          selectedAppointment.doctorId ||
+          selectedAppointment.DoctorId ||
+          doctor.doctorId ||
+          doctor.id ||
+          selectedAppointment.userId;
+        let branchId =
+          selectedAppointment.branchId ||
+          selectedAppointment.BranchId ||
+          selectedAppointment.branch?.branchId ||
+          selectedAppointment.branch?.id;
+
+        if (!branchId) {
+          const branchName = readFirst(selectedAppointment, [
+            "branchName",
+            "BranchName",
+            "branch.name",
+            "branch",
+            "Branch",
+          ]);
+          if (!branchName) {
+            throw new Error("Branch identifier not found on this appointment.");
+          }
+
+          const branchesResponse = await fetch(patientApiUrl(PATIENT_API.branches), {
+            headers: getApiHeaders(),
+          });
+          if (!branchesResponse.ok) {
+            throw new Error("Unable to find the appointment branch.");
+          }
+          const branches = parseApiList(await branchesResponse.json());
+          const matchedBranch = branches.find((branch) =>
+            normalizeComparable(readFirst(branch, ["branchName", "BranchName", "name", "Name"])) ===
+            normalizeComparable(branchName)
+          );
+          branchId = matchedBranch && readFirst(matchedBranch, ["branchId", "BranchId", "id", "Id"]);
+        }
+        if (!branchId) {
+          throw new Error("Branch identifier not found on this appointment.");
+        }
+
+        if (!doctorId) {
+          const doctorName = getAppointmentDoctor(selectedAppointment);
+          const doctorsUrl = `${patientApiUrl(PATIENT_API.doctors)}?${new URLSearchParams({
+            branchId: String(branchId),
+          }).toString()}`;
+          const doctorsResponse = await fetch(doctorsUrl, { headers: getApiHeaders() });
+          if (!doctorsResponse.ok) {
+            throw new Error("Unable to find the appointment doctor.");
+          }
+          const doctors = parseApiList(await doctorsResponse.json());
+          const matchedDoctor = doctors.find((item) =>
+            normalizeComparable(readFirst(item, ["doctorName", "DoctorName", "name", "Name"])) ===
+            normalizeComparable(doctorName)
+          );
+          doctorId = matchedDoctor && readFirst(matchedDoctor, ["doctorId", "DoctorId", "id", "Id"]);
+        }
         if (!doctorId) {
           throw new Error("Doctor identifier not found on this appointment.");
         }
+
         const slotsUrl = patientApiUrl(PATIENT_API.doctorSlots, { doctorId });
-        const response = await fetch(`${slotsUrl}?date=${encodeURIComponent(rescheduleDate)}`, {
+        const query = new URLSearchParams({
+          date: rescheduleDate,
+          branchId: String(branchId),
+        });
+        const response = await fetch(`${slotsUrl}?${query.toString()}`, {
           headers: getApiHeaders(),
         });
         if (!response.ok) {
@@ -1675,10 +1736,21 @@ function PatientAppointmentsPage({ visits = [], onRefresh }) {
         }
         const data = await response.json();
         const slotList = Array.isArray(data) ? data : (data.items || data.data || data.slots || []);
-        setRescheduleSlots(slotList.map((slot) => {
-          if (typeof slot === 'string') return slot;
-          return slot.start || slot.time || '';
-        }).filter(Boolean));
+        setRescheduleSlots(slotList
+          .filter((slot) => {
+            if (typeof slot === "string") return true;
+            const status = String(readFirst(slot, ["status", "Status"]) || "").toLowerCase();
+            return status !== "booked" &&
+              slot.isBooked !== true &&
+              slot.IsBooked !== true &&
+              slot.isAvailable !== false &&
+              slot.available !== false;
+          })
+          .map((slot) => {
+            if (typeof slot === "string") return slot;
+            return readFirst(slot, ["start", "startTime", "time", "slotTime", "slot"]) || "";
+          })
+          .filter(Boolean));
       } catch (err) {
         setRescheduleError(err.message || "Failed to load slots.");
         setRescheduleSlots([]);
