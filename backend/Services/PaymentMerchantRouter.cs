@@ -192,6 +192,7 @@ public class PaymentMerchantRouter
             await _db.CashfreeMerchantCredentials
                 .AsNoTracking()
                 .Where(x =>
+                    x.Provider == SupportedProvider &&
                     x.MerchantType == merchantType &&
                     x.HospitalId == hospitalId &&
                     x.Mode == mode &&
@@ -253,6 +254,7 @@ public class PaymentMerchantRouter
             await _db.CashfreeMerchantCredentials
                 .AsNoTracking()
                 .AnyAsync(x =>
+                    x.Provider == SupportedProvider &&
                     x.MerchantType == merchantType &&
                     x.HospitalId == hospitalId &&
                     x.Mode == mode &&
@@ -719,6 +721,7 @@ public class PaymentMerchantRouter
                 .AsNoTracking()
                 .SingleOrDefaultAsync(
                     x => x.Id == credentialId &&
+                         x.Provider == SupportedProvider &&
                          x.MerchantType == merchantType &&
                          x.HospitalId == hospitalId &&
                          x.Mode == mode,

@@ -37,7 +37,10 @@ public sealed class HospitalCashfreeGatewayService
         if (hospitalId <= 0 || !PaymentModePolicy.IsValidMode(mode))
             throw new ArgumentException("Invalid hospital merchant context.");
         var query = _db.CashfreeMerchantCredentials.AsNoTracking().Where(x =>
-            x.MerchantType == "Hospital" && x.HospitalId == hospitalId && x.Mode == mode);
+            x.Provider == CashfreeMerchantCredential.ProviderCashfree &&
+            x.MerchantType == CashfreeMerchantCredential.MerchantTypeHospital &&
+            x.HospitalId == hospitalId &&
+            x.Mode == mode);
         if (newPayment)
         {
             var m = await _db.HospitalMerchantSettings.AsNoTracking()
@@ -55,6 +58,14 @@ public sealed class HospitalCashfreeGatewayService
         if (c == null || !c.IsVerified || !c.HasStoredCredentials() ||
             !c.MatchesMerchant("Hospital", hospitalId, mode))
             throw new InvalidOperationException("Matching verified hospital credential not found.");
+        if (newPayment && await _db.CashfreeMerchantCredentials.AsNoTracking().AnyAsync(x =>
+                x.Provider == CashfreeMerchantCredential.ProviderCashfree &&
+                x.MerchantType == CashfreeMerchantCredential.MerchantTypeHospital &&
+                x.HospitalId == hospitalId &&
+                x.Mode == mode &&
+                x.RetiredAt == null &&
+                x.Version > c.Version, ct))
+            throw new InvalidOperationException("A newer Cashfree credential is awaiting verification.");
         return c;
     }
 

@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 
 namespace AuthDemo.Services;
 
@@ -32,6 +33,7 @@ public sealed class CmsCashfreeReconciliationService
 
     private readonly AppDbContext _db;
     private readonly IConfiguration _configuration;
+    private readonly IHostEnvironment? _environment;
 
     private readonly CmsSubscriptionCashfreeService
         _gateway;
@@ -42,31 +44,21 @@ public sealed class CmsCashfreeReconciliationService
 
     public CmsCashfreeReconciliationService(
         AppDbContext db,
-        CmsSubscriptionCashfreeService gateway, IConfiguration configuration)
+        CmsSubscriptionCashfreeService gateway, IConfiguration configuration,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
         _configuration = configuration;
+        _environment = environment;
     }
 
     // =====================================================
     // PAYMENTS - PROCESS CASHFREE WEBHOOK
     // =====================================================
 
-    private bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode)) return false;
-        var server = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var database = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(server);
-        var hasDatabase = !string.IsNullOrWhiteSpace(database);
-        if (hasServer != hasDatabase) return false;
-        if (!hasServer) return mode == "Live";
-        if (mode != "Test") return false;
-        var connection = _db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, server, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(connection.Database, database, StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);
 
     // Called only after independent gateway verification, while the purchase
     // is locked inside the serializable transaction. A false result leaves

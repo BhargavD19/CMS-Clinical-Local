@@ -327,6 +327,96 @@ public sealed class HospitalPaymentWebhookService
         }
     }
 
+    public async Task<WebhookResult> RecordOrderOrLinkEventAsync(
+        int hospitalId,
+        int? branchId,
+        int? billingId,
+        string mode,
+        int credentialId,
+        string eventType,
+        string eventCategory,
+        string? gatewayOrderId,
+        string? gatewayPaymentId,
+        string? gatewayLinkId,
+        long? hospitalPaymentOrderId,
+        long? hospitalPaymentLinkId,
+        decimal? amount,
+        byte[] rawBody,
+        string timestamp,
+        CancellationToken ct = default)
+    {
+        if (hospitalId <= 0 || credentialId <= 0 || !PaymentModePolicy.IsValidMode(mode) ||
+            rawBody == null || rawBody.Length is <= 0 or > 1048576 ||
+            string.IsNullOrWhiteSpace(eventType))
+            return new("Invalid", "Invalid webhook metadata.");
+
+        try
+        {
+            var sanitized = JsonSerializer.Serialize(new
+            {
+                type = eventType,
+                order_id = gatewayOrderId,
+                cf_payment_id = gatewayPaymentId,
+                link_id = gatewayLinkId,
+                mode
+            });
+
+            return await PersistAsync(new HospitalPaymentWebhookEvent
+            {
+                HospitalId = hospitalId,
+                BranchId = branchId,
+                BillingId = billingId,
+                Provider = "Cashfree",
+                Mode = mode,
+                CashfreeCredentialId = credentialId,
+                EventType = eventType.Length > 100 ? eventType[..100] : eventType,
+                EventCategory = eventCategory,
+                GatewayOrderId = gatewayOrderId,
+                GatewayPaymentId = gatewayPaymentId,
+                GatewayLinkId = gatewayLinkId,
+                HospitalPaymentOrderId = hospitalPaymentOrderId,
+                HospitalPaymentLinkId = hospitalPaymentLinkId,
+                Amount = amount,
+                Currency = "INR",
+                SignatureVerified = true,
+                SignatureVerifiedAtUtc = DateTime.UtcNow,
+                WebhookTimestamp = timestamp,
+                PayloadHash = Hash(rawBody),
+                PayloadSanitized = true,
+                PayloadJson = sanitized,
+                ProcessingStatus = eventType is "PAYMENT_FAILED_WEBHOOK" or "PAYMENT_USER_DROPPED_WEBHOOK"
+                    ? HospitalPaymentWebhookEvent.StatusProcessed
+                    : HospitalPaymentWebhookEvent.StatusReceived,
+                ProcessedAt = eventType is "PAYMENT_FAILED_WEBHOOK" or "PAYMENT_USER_DROPPED_WEBHOOK"
+                    ? DateTime.UtcNow
+                    : null,
+                RetryDisabled = true,
+                ReconciliationNotes = $"Verified {mode} hospital webhook notification logged."
+            }, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _db.ChangeTracker.Clear();
+            _logger.LogWarning("Hospital webhook logging skipped. Hospital={HospitalId}, ErrorType={ErrorType}", hospitalId, ex.GetType().Name);
+            return new("Unavailable", "Webhook logging unavailable.");
+        }
+    }
+
+    public async Task MarkOrderOrLinkWebhookProcessedAsync(long? webhookEventId, CancellationToken ct = default)
+    {
+        if (!webhookEventId.HasValue || webhookEventId.Value <= 0)
+            return;
+
+        var now = DateTime.UtcNow;
+        await _db.HospitalPaymentWebhookEvents
+            .Where(x => x.Id == webhookEventId.Value && x.SignatureVerified)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.ProcessingStatus, HospitalPaymentWebhookEvent.StatusProcessed)
+                .SetProperty(x => x.ProcessedAt, x => x.ProcessedAt ?? (DateTime?)now)
+                .SetProperty(x => x.UpdatedAtUtc, now), ct);
+    }
+
     // Shared inbox persistence. Only authenticated, server-resolved events may
     // reach this private method. Exact body deduplication is not financial
     // idempotency: changed representations can produce different hashes.

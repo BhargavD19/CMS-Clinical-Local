@@ -8,6 +8,7 @@ using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.EntityFrameworkCore;
 
 namespace AuthDemo.Services;
@@ -24,14 +25,17 @@ public sealed class HospitalRefundReconciliationService
 
     private readonly IConfiguration? _configuration;
     private readonly IServiceScopeFactory? _scopeFactory;
+    private readonly IHostEnvironment? _environment;
 
     public HospitalRefundReconciliationService(AppDbContext db, HospitalCashfreeGatewayService gateway,
-        IConfiguration? configuration = null, IServiceScopeFactory? scopeFactory = null)
+        IConfiguration? configuration = null, IServiceScopeFactory? scopeFactory = null,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
         _configuration = configuration;
         _scopeFactory = scopeFactory;
+        _environment = environment;
     }
 
     public sealed record Result(long RefundId, string Outcome, string Message, string? GatewayRefundId = null);
@@ -375,20 +379,8 @@ public sealed class HospitalRefundReconciliationService
         }
     }
 
-    private bool IsFinancialEnvironmentAllowed(AppDbContext db, string? mode)
-    {
-        if (_configuration == null || mode is not ("Test" or "Live")) return false;
-        var server = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var database = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(server);
-        var hasDatabase = !string.IsNullOrWhiteSpace(database);
-        if (hasServer != hasDatabase) return false;
-        if (!hasServer) return mode == "Live";
-        if (mode != "Test") return false;
-        var connection = db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, server, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(connection.Database, database, StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(AppDbContext db, string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, db, mode, _environment);
 
     private static string? ReadId(JsonElement source, string name)
     {

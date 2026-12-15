@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
@@ -18,17 +19,20 @@ public sealed class HospitalSettlementReconciliationService
     private readonly ICashfreeSettlementEvidenceProvider? _evidenceProvider;
     private readonly IConfiguration _configuration;
     private readonly HospitalSettlementReconciliationLockService _lockService;
+    private readonly IHostEnvironment? _environment;
 
     public HospitalSettlementReconciliationService(
         AppDbContext db,
         IConfiguration configuration,
         HospitalSettlementReconciliationLockService lockService,
-        ICashfreeSettlementEvidenceProvider? evidenceProvider = null)
+        ICashfreeSettlementEvidenceProvider? evidenceProvider = null,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _evidenceProvider = evidenceProvider;
         _configuration = configuration;
         _lockService = lockService;
+        _environment = environment;
     }
 
     public sealed record Result(
@@ -555,14 +559,10 @@ public sealed class HospitalSettlementReconciliationService
             current.SettlementDifference, current.ReconciliationNotes);
     }
 
-    // Sandbox remains useful for payment testing, but must not write actual
-    // settlement metadata. A configured sandbox target (even incomplete) blocks
-    // this financial reconciliation path. No new configuration keys are needed.
     private void EnsureLiveSettlementEnvironment()
     {
-        if (!string.IsNullOrWhiteSpace(_configuration["Payments:SandboxIsolation:Server"]) ||
-            !string.IsNullOrWhiteSpace(_configuration["Payments:SandboxIsolation:Database"]))
-            throw new InvalidOperationException("Actual settlement reconciliation is unavailable in a Sandbox deployment.");
+        if (!PaymentModePolicy.IsLiveSettlementEnvironmentAllowed(_configuration, _db, _environment))
+            throw new InvalidOperationException("Actual settlement reconciliation is unavailable in the configured environment.");
     }
 
     private static void ValidateSettlementIdentity(HospitalGatewaySettlement settlement)

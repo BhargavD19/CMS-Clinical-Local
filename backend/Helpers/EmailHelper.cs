@@ -6,7 +6,9 @@ using MailKit;
 using MailKit.Net.Smtp;
 using MailKit.Security;
 using MimeKit;
+using AuthDemo.Services;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Helpers;
@@ -15,11 +17,13 @@ public class EmailHelper
 {
     private readonly IConfiguration _config;
     private readonly ILogger<EmailHelper>? _logger;
+    private readonly IHostEnvironment? _environment;
 
-    public EmailHelper(IConfiguration config, ILogger<EmailHelper>? logger = null)
+    public EmailHelper(IConfiguration config, ILogger<EmailHelper>? logger = null, IHostEnvironment? environment = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _logger = logger;
+        _environment = environment;
     }
 
     public async Task SendEmail(string toEmail, string otp)
@@ -149,11 +153,7 @@ public class EmailHelper
 
         // This transport helper cannot verify the actual database connection.
         // The caller must enforce database isolation against the committed ledger.
-        var sandboxServer = _config["Payments:SandboxIsolation:Server"]?.Trim();
-        var sandboxDatabase = _config["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(sandboxServer);
-        var hasDatabase = !string.IsNullOrWhiteSpace(sandboxDatabase);
-        if (hasServer != hasDatabase || (mode == "Test") != (hasServer && hasDatabase))
+        if (!PaymentModePolicy.IsFinancialEnvironmentConfigured(_config, mode, _environment))
             throw new InvalidOperationException("Payment email mode does not match the deployment isolation configuration.");
 
         var isSandbox = mode == "Test";

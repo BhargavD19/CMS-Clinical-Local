@@ -10,6 +10,7 @@ using AuthDemo.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Services;
@@ -25,11 +26,13 @@ public sealed class HospitalPaymentLinkService
     private readonly HospitalPaymentAllocationService _allocation;
     private readonly HospitalPaymentOrderService? _orderService;
     private readonly ILogger<HospitalPaymentLinkService> _logger;
+    private readonly IHostEnvironment? _environment;
 
     public HospitalPaymentLinkService(AppDbContext db,
         HospitalCashfreeGatewayService gateway, IConfiguration config,
         ILogger<HospitalPaymentLinkService> logger, HospitalPaymentAllocationService allocation,
-        HospitalPaymentOrderService? orderService = null)
+        HospitalPaymentOrderService? orderService = null,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
@@ -37,36 +40,11 @@ public sealed class HospitalPaymentLinkService
         _logger = logger;
         _allocation = allocation;
         _orderService = orderService;
+        _environment = environment;
     }
 
-    private bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode))
-            return false;
-
-        var sandboxServer = _config["Payments:SandboxIsolation:Server"]?.Trim();
-        var sandboxDatabase = _config["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(sandboxServer);
-        var hasDatabase = !string.IsNullOrWhiteSpace(sandboxDatabase);
-
-        // A partial declaration is a configuration error for either mode.
-        if (hasServer != hasDatabase)
-            return false;
-
-        if (!hasServer)
-            return mode == PaymentModePolicy.LiveMode;
-
-        // A sandbox deployment must not allocate Live payments even if its
-        // configured connection was accidentally changed.
-        if (mode != PaymentModePolicy.TestMode)
-            return false;
-
-        var connection = _db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, sandboxServer,
-                   StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, sandboxDatabase,
-                   StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_config, _db, mode, _environment);
 
     private bool Enabled => _config.GetValue<bool>("Payments:HospitalPaymentLinks:Enabled");
     private static IActionResult Error(int code, string message, long? id = null) =>
@@ -159,11 +137,17 @@ public sealed class HospitalPaymentLinkService
                     x.HospitalId == hospitalId && x.BillingId == bill.Id && x.Mode != merchant.Mode, ct))
                 return Error(409, "Invoice contains payment records from another gateway environment.");
             var credential = await _db.CashfreeMerchantCredentials.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.Provider == CashfreeMerchantCredential.ProviderCashfree &&
                 x.HospitalId == hospitalId && x.MerchantType == "Hospital" && x.Mode == merchant.Mode &&
                 x.IsActive && x.IsVerified && x.RetiredAt == null, ct);
             if (credential == null || !credential.HasStoredCredentials() ||
                 !PaymentModePolicy.IsModeAllowed(merchant.Mode, credential.Mode) || !credential.CanUseForNewPayments("Hospital", hospitalId, merchant.Mode))
                 return Error(409, "Verified hospital credentials required.");
+            if (await _db.CashfreeMerchantCredentials.AsNoTracking().AnyAsync(x =>
+                    x.Provider == CashfreeMerchantCredential.ProviderCashfree &&
+                    x.HospitalId == hospitalId && x.MerchantType == "Hospital" && x.Mode == merchant.Mode &&
+                    x.RetiredAt == null && x.Version > credential.Version, ct))
+                return Error(409, "A newer Cashfree credential is awaiting verification.");
             var (paid, refunded, orders, qrs, links, errorResult) =
                 await ComputeInvoiceBalanceAsync(hospitalId, bill.Id, ct);
             if (errorResult != null) return errorResult;

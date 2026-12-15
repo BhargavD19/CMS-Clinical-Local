@@ -354,8 +354,20 @@ public sealed class HospitalPaymentsController : ControllerBase
 
         // The shared service performs merchant checks, payment balance
         // calculations, reservations, idempotency and gateway order creation.
-        return await _orderService.CreateAsync(
+        var orderResult = await _orderService.CreateAsync(
             HospitalId, bill, dto.Amount, dto.IdempotencyKey);
+        if (orderResult is OkObjectResult okOrder && okOrder.Value != null)
+        {
+            var payload = JsonSerializer.SerializeToElement(okOrder.Value);
+            if (payload.ValueKind == JsonValueKind.Object &&
+                string.Equals(Value(payload, "mode"), PaymentModePolicy.LiveMode, StringComparison.Ordinal))
+            {
+                AddHospitalPaymentAudit("Live Hospital Payment Order Created",
+                    $"BillingId={bill.Id}; LocalOrderId={Value(payload, "localOrderId")}; Reused={payload.TryGetProperty("reused", out var r) && r.ValueKind == JsonValueKind.True}");
+                await _db.SaveChangesAsync();
+            }
+        }
+        return orderResult;
     }
 
     [HttpGet("bills/{billingId:int}/orders")]
@@ -471,6 +483,13 @@ public sealed class HospitalPaymentsController : ControllerBase
     private async Task<IActionResult> VerifyOrderAsync(HospitalPaymentOrder order, string? paymentId, CancellationToken ct)
     {
         var result = await _allocationService.VerifyAndAllocateOrderAsync(order, paymentId, ct);
+        if (result.StatusCode == 200 && string.Equals(order.Mode, PaymentModePolicy.LiveMode, StringComparison.Ordinal))
+        {
+            AddHospitalPaymentAudit("Live Hospital Payment Verified",
+                $"BillingId={order.BillingId}; LocalOrderId={order.LocalOrderId}; GatewayPaymentId={result.GatewayPaymentId}");
+            if (_db.ChangeTracker.HasChanges())
+                await _db.SaveChangesAsync(ct);
+        }
         return result.StatusCode switch
         {
             200 => Ok(new
@@ -610,7 +629,15 @@ public sealed class HospitalPaymentsController : ControllerBase
                 var linkStatus = Value(linkPayload, "link_status") ?? Value(data, "link_status");
                 if (linkStatus is not ("PAID" or "EXPIRED" or "CANCELLED"))
                     return StatusCode(503, new { received = false, status = "AwaitingReconciliation" });
-                return await ReconcileLinkWebhookAsync(link, linkService, ct);
+                var linkEventLog = await webhookService.RecordOrderOrLinkEventAsync(
+                    link.HospitalId, link.BranchId, link.BillingId, mode, link.CashfreeCredentialId!.Value,
+                    type, HospitalPaymentWebhookEvent.CategoryPaymentLink, link.GatewayOrderId,
+                    link.GatewayPaymentId, link.GatewayLinkId, link.HospitalPaymentOrderId, link.Id,
+                    link.Amount, raw, timestamps[0]!, ct);
+                var linkResponse = await ReconcileLinkWebhookAsync(link, linkService, ct);
+                if (linkResponse is OkObjectResult)
+                    await webhookService.MarkOrderOrLinkWebhookProcessedAsync(linkEventLog.EventId, ct);
+                return linkResponse;
             }
             if (!data.TryGetProperty("order", out var orderData)) return StatusCode(503);
             var gatewayOrderId = Value(orderData, "order_id");
@@ -622,7 +649,14 @@ public sealed class HospitalPaymentsController : ControllerBase
             if (!await _gateway.VerifyWebhookSignatureAsync(order.HospitalId, mode, raw,
                 timestamps[0]!, signatures[0]!, order.CashfreeCredentialId!.Value, ct)) return Unauthorized();
             // Failed or dropped attempts never release the reservation automatically.
-            if (type is "PAYMENT_FAILED_WEBHOOK" or "PAYMENT_USER_DROPPED_WEBHOOK") return Ok(new { received = true });
+            if (type is "PAYMENT_FAILED_WEBHOOK" or "PAYMENT_USER_DROPPED_WEBHOOK")
+            {
+                var failedLog = await webhookService.RecordOrderOrLinkEventAsync(
+                    order.HospitalId, order.BranchId, order.BillingId, mode, order.CashfreeCredentialId!.Value,
+                    type, HospitalPaymentWebhookEvent.CategoryPayment, gatewayOrderId, null, null,
+                    order.Id, null, order.Amount, raw, timestamps[0]!, ct);
+                return Ok(new { received = true, mode, duplicate = failedLog.Duplicate, eventId = failedLog.EventId });
+            }
             // Refund/dispute events need their own durable verified handlers.
             if (type != "PAYMENT_SUCCESS_WEBHOOK") return StatusCode(503);
             if (!data.TryGetProperty("payment", out var payment)) return BadRequest();
@@ -688,10 +722,17 @@ public sealed class HospitalPaymentsController : ControllerBase
                 });
             }
 
+            var orderEventLog = await webhookService.RecordOrderOrLinkEventAsync(
+                order.HospitalId, order.BranchId, order.BillingId, mode, order.CashfreeCredentialId!.Value,
+                type, HospitalPaymentWebhookEvent.CategoryPayment, gatewayOrderId, paymentId, null,
+                order.Id, null, order.Amount, raw, timestamps[0]!, ct);
             var result = await VerifyOrderAsync(order, paymentId, ct);
-            return result is OkObjectResult
-                ? Ok(new { received = true, mode, isSandbox = mode == "Test", financialProcessingConfirmed = true, realPaymentConfirmed = mode == "Live" })
-                : StatusCode(503, new { received = false, status = "ReviewRequired" });
+            if (result is OkObjectResult)
+            {
+                await webhookService.MarkOrderOrLinkWebhookProcessedAsync(orderEventLog.EventId, ct);
+                return Ok(new { received = true, mode, duplicate = orderEventLog.Duplicate, eventId = orderEventLog.EventId, isSandbox = mode == "Test", financialProcessingConfirmed = true, realPaymentConfirmed = mode == "Live" });
+            }
+            return StatusCode(503, new { received = false, status = "ReviewRequired" });
         }
         catch (JsonException) { return BadRequest(); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

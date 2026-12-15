@@ -6,6 +6,7 @@ using AuthDemo.Data;
 using AuthDemo.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Services;
@@ -24,6 +25,7 @@ public sealed class HospitalPaymentRecoveryExecutor
     private readonly HospitalPaymentRecoveryService _attempts;
     private readonly IConfiguration _configuration;
     private readonly ILogger<HospitalPaymentRecoveryExecutor> _logger;
+    private readonly IHostEnvironment? _environment;
 
     public HospitalPaymentRecoveryExecutor(
         AppDbContext db,
@@ -31,7 +33,8 @@ public sealed class HospitalPaymentRecoveryExecutor
         HospitalPaymentAllocationService allocation,
         HospitalPaymentRecoveryService attempts,
         IConfiguration configuration,
-        ILogger<HospitalPaymentRecoveryExecutor> logger)
+        ILogger<HospitalPaymentRecoveryExecutor> logger,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
@@ -39,6 +42,7 @@ public sealed class HospitalPaymentRecoveryExecutor
         _attempts = attempts;
         _configuration = configuration;
         _logger = logger;
+        _environment = environment;
     }
 
     public sealed record RecoveryResult(
@@ -54,20 +58,8 @@ public sealed class HospitalPaymentRecoveryExecutor
         status is "Creating" or "Pending" or "QrInitiating" or "QrIssued"
             or "Expired" or "Failed";
 
-    private bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode)) return false;
-        var sandboxServer = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var sandboxDatabase = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(sandboxServer);
-        var hasDatabase = !string.IsNullOrWhiteSpace(sandboxDatabase);
-        if (hasServer != hasDatabase) return false;
-        if (!hasServer) return mode == PaymentModePolicy.LiveMode;
-        if (mode != PaymentModePolicy.TestMode) return false;
-        var connection = _db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, sandboxServer, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, sandboxDatabase, StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);
 
     private async Task<RecoveryResult?> CheckExistingAllocationAsync(
         int hospitalId,

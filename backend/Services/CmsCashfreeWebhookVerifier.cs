@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using AuthDemo.Models;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using AuthDemo.Data;
 using Microsoft.EntityFrameworkCore;
 
@@ -32,6 +33,7 @@ public sealed class CmsCashfreeWebhookVerifier
 {
     private readonly AppDbContext _db;
     private readonly IConfiguration? _configuration;
+    private readonly IHostEnvironment? _environment;
 
     private readonly CashfreeCredentialStoreService
         _credentialStore;
@@ -47,11 +49,13 @@ public sealed class CmsCashfreeWebhookVerifier
     public CmsCashfreeWebhookVerifier(
         AppDbContext db,
         CashfreeCredentialStoreService credentialStore,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _credentialStore = credentialStore;
         _configuration = configuration;
+        _environment = environment;
     }
 
     // =====================================================
@@ -199,7 +203,8 @@ public sealed class CmsCashfreeWebhookVerifier
         var now = DateTime.UtcNow;
         var stored = _db.CashfreeMerchantCredentials
             .AsNoTracking()
-            .Where(x => x.MerchantType == CashfreeMerchantCredential.MerchantTypeCms &&
+            .Where(x => x.Provider == CashfreeMerchantCredential.ProviderCashfree &&
+                x.MerchantType == CashfreeMerchantCredential.MerchantTypeCms &&
                 x.HospitalId == null && x.Mode == mode && x.IsVerified &&
                 (!pinnedCredentialId.HasValue || x.Id == pinnedCredentialId.Value) &&
                 ((x.IsActive && x.RetiredAt == null) ||
@@ -273,22 +278,8 @@ public sealed class CmsCashfreeWebhookVerifier
         return false;
     }
 
-    private bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (mode is not ("Test" or "Live")) return false;
-        // A missing configuration dependency must not authorize a webhook.
-        if (_configuration == null) return false;
-        var server = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var database = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(server);
-        var hasDatabase = !string.IsNullOrWhiteSpace(database);
-        if (hasServer != hasDatabase) return false;
-        if (!hasServer) return mode == "Live";
-        if (mode != "Test") return false;
-        var connection = _db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, server, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, database, StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);
 
     private static string? ReadId(JsonElement entity, string name)
     {

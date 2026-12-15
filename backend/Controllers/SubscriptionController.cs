@@ -52,34 +52,8 @@ public class SubscriptionController : ControllerBase
     // A simulated Paid status is not proof of captured payment.
     // This guard must be used by both renewal and upgrade activation.
     // ============================================================
-    private bool IsFinancialEnvironmentAllowed(string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode))
-            return false;
-
-        var sandboxServer = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var sandboxDatabase = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(sandboxServer);
-        var hasDatabase = !string.IsNullOrWhiteSpace(sandboxDatabase);
-
-        // A partial declaration is a configuration error for either mode.
-        if (hasServer != hasDatabase)
-            return false;
-
-        if (!hasServer)
-            return mode == PaymentModePolicy.LiveMode;
-
-        // A sandbox deployment must not allocate Live payments even if its
-        // configured connection was accidentally changed.
-        if (mode != PaymentModePolicy.TestMode)
-            return false;
-
-        var connection = _context.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, sandboxServer,
-                   StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, sandboxDatabase,
-                   StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _context, mode, _environment);
 
     private async Task<bool> HasVerifiedCmsGatewayPaymentAsync(SubscriptionPurchase purchase)
     {

@@ -16,6 +16,7 @@ using AuthDemo.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Controllers;
@@ -47,6 +48,7 @@ public sealed class CmsSubscriptionWebhookController
         _reconciliation;
     private readonly ILogger<CmsSubscriptionWebhookController>
         _logger;
+    private readonly IHostEnvironment? _environment;
 
     // =====================================================
     // PAYMENTS - DEPENDENCY INJECTION
@@ -58,7 +60,8 @@ public sealed class CmsSubscriptionWebhookController
         IConfiguration configuration,
         CmsCashfreeReconciliationService reconciliation,
         ILogger<CmsSubscriptionWebhookController> logger,
-        IServiceScopeFactory scopeFactory)
+        IServiceScopeFactory scopeFactory,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _verifier = verifier;
@@ -66,6 +69,7 @@ public sealed class CmsSubscriptionWebhookController
         _reconciliation = reconciliation;
         _logger = logger;
         _scopeFactory = scopeFactory;
+        _environment = environment;
     }
 
     // =====================================================
@@ -93,6 +97,16 @@ public sealed class CmsSubscriptionWebhookController
             return StatusCode(503, new
             {
                 message = "Invalid CMS webhook configuration."
+            });
+        }
+
+        if (!IsFinancialEnvironmentAllowed(_db, mode))
+        {
+            _logger.LogWarning("Rejected CMS webhook for disallowed environment mode. Mode={Mode}", mode);
+            return StatusCode(503, new
+            {
+                received = false,
+                message = PaymentModePolicy.GetEnvironmentMismatchMessage(_configuration, mode, _environment)
             });
         }
 
@@ -973,20 +987,8 @@ public sealed class CmsSubscriptionWebhookController
         }
     }
 
-    private bool IsFinancialEnvironmentAllowed(AppDbContext db, string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode)) return false;
-        var server = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var database = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(server);
-        var hasDatabase = !string.IsNullOrWhiteSpace(database);
-        if (hasServer != hasDatabase) return false;
-        if (!hasServer) return mode == PaymentModePolicy.LiveMode;
-        if (mode != PaymentModePolicy.TestMode) return false;
-        var connection = db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, server, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, database, StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(AppDbContext db, string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, db, mode, _environment);
 
     private static async Task<bool> HasOriginalCredentialAsync(AppDbContext db, SubscriptionPurchase purchase)
     {

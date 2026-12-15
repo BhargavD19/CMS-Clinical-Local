@@ -23,6 +23,8 @@ public class CashfreeMerchantCredential
     public const string MerchantTypeCms = "CMS";
     public const string MerchantTypeHospital = "Hospital";
 
+    public const string ProviderCashfree = "Cashfree";
+
     public const string ModeTest = "Test";
     public const string ModeLive = "Live";
 
@@ -31,6 +33,13 @@ public class CashfreeMerchantCredential
     // ==============================
 
     public int Id { get; set; }
+
+    // ==============================
+    // Payment Provider
+    // ==============================
+
+    [Required, MaxLength(30)]
+    public string Provider { get; set; } = ProviderCashfree;
 
     // ==============================
     // Merchant Ownership
@@ -118,6 +127,14 @@ public class CashfreeMerchantCredential
             && !string.Equals(
                 mode,
                 ModeLive,
+                StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!string.Equals(
+                Provider,
+                ProviderCashfree,
                 StringComparison.Ordinal))
         {
             return false;

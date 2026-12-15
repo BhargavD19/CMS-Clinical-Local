@@ -42,6 +42,7 @@ public sealed class CmsWebhookRetryBackgroundService
     private long _retryCursor;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IConfiguration _configuration;
+    private readonly IHostEnvironment? _environment;
 
     private readonly ILogger<CmsWebhookRetryBackgroundService>
         _logger;
@@ -53,11 +54,13 @@ public sealed class CmsWebhookRetryBackgroundService
     public CmsWebhookRetryBackgroundService(
         IServiceScopeFactory scopeFactory,
         IConfiguration configuration,
-        ILogger<CmsWebhookRetryBackgroundService> logger)
+        ILogger<CmsWebhookRetryBackgroundService> logger,
+        IHostEnvironment? environment = null)
     {
         _scopeFactory = scopeFactory;
         _configuration = configuration;
         _logger = logger;
+        _environment = environment;
     }
 
     // =====================================================
@@ -280,24 +283,13 @@ public sealed class CmsWebhookRetryBackgroundService
             var db = scope.ServiceProvider
                 .GetRequiredService<AppDbContext>();
 
-            var mode = AllowedMode(db);
-            if (mode == null || AllowedMode(lockDb) != mode)
+            var allowedModes = AllowedModes(db, lockDb);
+            if (allowedModes.Length == 0)
             {
                 _logger.LogWarning("CMS webhook retry skipped: financial database isolation mismatch.");
                 return;
             }
             var now = DateTime.UtcNow;
-
-            // =============================================
-            // PAYMENTS - SELECT ELIGIBLE CASHFREE EVENTS
-            //
-            // Historical payment events are not converted
-            // or submitted to the Cashfree reconciliation
-            // service.
-            //
-            // ReceivedAt provides age-based scheduling.
-            // True per-attempt backoff requires LastAttemptAt.
-            // =============================================
 
             var minimumAge = now.AddMinutes(-2);
 
@@ -306,7 +298,7 @@ public sealed class CmsWebhookRetryBackgroundService
                     .AsNoTracking()
                     .Where(x =>
                         x.EventType == PaymentSuccessEvent &&
-                        x.Mode == mode && x.EventId.StartsWith("cashfree:") &&
+                        allowedModes.Contains(x.Mode) && x.EventId.StartsWith("cashfree:") &&
                         (x.ProcessingStatus == "Received" ||
                          x.ProcessingStatus == "Failed" ||
                          x.ProcessingStatus ==
@@ -322,10 +314,6 @@ public sealed class CmsWebhookRetryBackgroundService
                     })
                     .Take(batchSize * 5)
                     .ToListAsync(token);
-
-            // =============================================
-            // PAYMENTS - AGE-BASED RETRY SCHEDULE
-            // =============================================
 
             if (candidates.Count == 0)
                 _retryCursor = 0;
@@ -344,9 +332,10 @@ public sealed class CmsWebhookRetryBackgroundService
                 .Select(x => x.Id)
                 .ToList();
 
-            // Recover initial activations that were interrupted after payment commit.
-            // A separate bounded cursor prevents older blocked activations starving newer ones.
-            await RecoverPendingActivationsAsync(db, mode, batchSize, token);
+            foreach (var activeMode in allowedModes)
+            {
+                await RecoverPendingActivationsAsync(db, activeMode, batchSize, token);
+            }
             if (ids.Count == 0)
             {
                 if (candidates.Count > 0) _retryCursor = candidates.Last().Id;
@@ -358,14 +347,11 @@ public sealed class CmsWebhookRetryBackgroundService
                 "{EventCount} webhook events.",
                 ids.Count);
 
-            // =============================================
-            // PAYMENTS - PROCESS EACH WEBHOOK
-            // =============================================
-
             foreach (var id in ids)
             {
                 token.ThrowIfCancellationRequested();
-                if (!_configuration.GetValue<bool>("Payments:CmsWebhookRetry:Enabled") || AllowedMode(db) != mode) break;
+                if (!_configuration.GetValue<bool>("Payments:CmsWebhookRetry:Enabled") ||
+                    AllowedModes(db).Length == 0) break;
 
                 _retryCursor = id;
                 await ProcessOneAsync(
@@ -484,7 +470,8 @@ public sealed class CmsWebhookRetryBackgroundService
                 return;
             }
 
-            if (AllowedMode(db) != webhook.Mode || !PaymentModePolicy.IsValidMode(webhook.Mode) ||
+            if (!PaymentModePolicy.IsValidMode(webhook.Mode) ||
+                !IsFinancialEnvironmentAllowed(db, webhook.Mode) ||
                 !HasValidInboxIdentity(webhook.EventId, webhook.PayloadJson) ||
                 !_configuration.GetValue<bool>("Payments:CmsWebhookRetry:Enabled"))
             {
@@ -609,12 +596,12 @@ public sealed class CmsWebhookRetryBackgroundService
         var db = scope.ServiceProvider
             .GetRequiredService<AppDbContext>();
 
-        var mode = AllowedMode(db);
-        if (mode == null) return;
         var identity = await db.CmsPaymentWebhookEvents.AsNoTracking()
-            .Where(x => x.Id == id && x.Mode == mode && x.EventType == PaymentSuccessEvent)
-            .Select(x => new { x.EventId, x.PayloadJson }).SingleOrDefaultAsync(token);
-        if (identity == null || !HasValidInboxIdentity(identity.EventId, identity.PayloadJson)) return;
+            .Where(x => x.Id == id && x.EventType == PaymentSuccessEvent)
+            .Select(x => new { x.EventId, x.PayloadJson, x.Mode }).SingleOrDefaultAsync(token);
+        if (identity == null || !IsFinancialEnvironmentAllowed(db, identity.Mode) ||
+            !HasValidInboxIdentity(identity.EventId, identity.PayloadJson)) return;
+        var mode = identity.Mode;
 
         var safeReason =
             string.IsNullOrWhiteSpace(reason)
@@ -686,11 +673,16 @@ public sealed class CmsWebhookRetryBackgroundService
         }
     }
 
-    private string? AllowedMode(AppDbContext db)
+    private string[] AllowedModes(AppDbContext db, AppDbContext? secondaryDb = null)
     {
-        if (IsFinancialEnvironmentAllowed(db, PaymentModePolicy.TestMode)) return PaymentModePolicy.TestMode;
-        if (IsFinancialEnvironmentAllowed(db, PaymentModePolicy.LiveMode)) return PaymentModePolicy.LiveMode;
-        return null;
+        var modes = new System.Collections.Generic.List<string>(2);
+        if (IsFinancialEnvironmentAllowed(db, PaymentModePolicy.TestMode) &&
+            (secondaryDb == null || IsFinancialEnvironmentAllowed(secondaryDb, PaymentModePolicy.TestMode)))
+            modes.Add(PaymentModePolicy.TestMode);
+        if (IsFinancialEnvironmentAllowed(db, PaymentModePolicy.LiveMode) &&
+            (secondaryDb == null || IsFinancialEnvironmentAllowed(secondaryDb, PaymentModePolicy.LiveMode)))
+            modes.Add(PaymentModePolicy.LiveMode);
+        return modes.ToArray();
     }
 
     private static bool HasValidInboxIdentity(string? eventId, string? payload) =>
@@ -721,7 +713,8 @@ public sealed class CmsWebhookRetryBackgroundService
         foreach (var id in ids)
         {
             ct.ThrowIfCancellationRequested();
-            if (!_configuration.GetValue<bool>("Payments:CmsWebhookRetry:Enabled") || AllowedMode(db) != mode) break;
+            if (!_configuration.GetValue<bool>("Payments:CmsWebhookRetry:Enabled") ||
+                !IsFinancialEnvironmentAllowed(db, mode)) break;
             _activationCursor = id;
             try
             {
@@ -902,20 +895,8 @@ public sealed class CmsWebhookRetryBackgroundService
         }
     }
 
-    private bool IsFinancialEnvironmentAllowed(AppDbContext db, string? mode)
-    {
-        if (!PaymentModePolicy.IsValidMode(mode)) return false;
-        var server = _configuration["Payments:SandboxIsolation:Server"]?.Trim();
-        var database = _configuration["Payments:SandboxIsolation:Database"]?.Trim();
-        var hasServer = !string.IsNullOrWhiteSpace(server);
-        var hasDatabase = !string.IsNullOrWhiteSpace(database);
-        if (hasServer != hasDatabase) return false;
-        if (!hasServer) return mode == PaymentModePolicy.LiveMode;
-        if (mode != PaymentModePolicy.TestMode) return false;
-        var connection = db.Database.GetDbConnection();
-        return string.Equals(connection.DataSource, server, StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(connection.Database, database, StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsFinancialEnvironmentAllowed(AppDbContext db, string? mode) =>
+        PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, db, mode, _environment);
 
     private static async Task<bool> HasOriginalCredentialAsync(AppDbContext db, SubscriptionPurchase purchase)
     {

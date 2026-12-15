@@ -16,6 +16,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
 
 namespace AuthDemo.Controllers;
 
@@ -27,15 +28,18 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
     private readonly AppDbContext _db;
     private readonly ICashfreeSettlementSummaryProvider _gateway;
     private readonly IConfiguration _configuration;
+    private readonly IHostEnvironment? _environment;
 
     public CmsPaymentRevenueReportsController(
         AppDbContext db,
         ICashfreeSettlementSummaryProvider gateway,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IHostEnvironment? environment = null)
     {
         _db = db;
         _gateway = gateway;
         _configuration = configuration;
+        _environment = environment;
     }
 
     // CMS settlement request DTOs
@@ -570,10 +574,10 @@ public sealed class CmsPaymentRevenueReportsController : ControllerBase
             .Where(x => x.Id == 1 && x.Provider == "Cashfree")
             .Select(x => (string?)x.Mode).SingleOrDefaultAsync(ct);
 
-    // Any Sandbox marker, even a partially configured pair, blocks real payout imports.
+    // Live settlement sync requires non-sandbox Production OR explicit opt-in
+    // Payments:AllowLiveInDevelopment with matching isolation target.
     private bool IsLiveSettlementEnvironment() =>
-        string.IsNullOrWhiteSpace(_configuration["Payments:SandboxIsolation:Server"]) &&
-        string.IsNullOrWhiteSpace(_configuration["Payments:SandboxIsolation:Database"]);
+        PaymentModePolicy.IsLiveSettlementEnvironmentAllowed(_configuration, _db, _environment);
 
     private bool SyncEnabled() => IsLiveSettlementEnvironment() && _configuration.GetValue<bool>("Payments:SettlementSync:Enabled") &&
         _configuration.GetValue<bool>("Payments:SettlementSync:CashfreeSummaryVerified");

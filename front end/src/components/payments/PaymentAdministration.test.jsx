@@ -350,4 +350,196 @@ describe('PaymentAdministration (hospital merchant verification)', () => {
     const options = Array.from(reviewSelect.querySelectorAll('option')).map((option) => option.textContent);
     expect(options).toEqual(['Approved', 'Submitted', 'UnderReview', 'Rejected', 'NotStarted']);
   });
+
+  test('displays Test and Live modes independently, blocks Live test-connection when Development Live is disabled, and allows Live when explicitly enabled', async () => {
+    jest.spyOn(api, 'fetchCmsMerchantSettings')
+      .mockResolvedValueOnce({
+        exists: true,
+        provider: 'Cashfree',
+        merchantName: 'CMS Owner',
+        mode: 'Test',
+        isEnabled: true,
+        kycStatus: 'NotStarted',
+        credentialConfigured: true,
+        isCredentialVerified: true,
+        maskedAppId: '************1111',
+        environment: 'Development',
+        allowLiveInDevelopment: false,
+        environmentStatus: {
+          environment: 'Development',
+          allowLiveInDevelopment: false,
+          testAllowed: true,
+          liveAllowed: false,
+          liveVerificationAllowed: false,
+        },
+        modes: {
+          test: {
+            mode: 'Test',
+            environmentAllowed: true,
+            credentialConfigured: true,
+            isVerified: true,
+            hasPendingRotation: false,
+            maskedAppId: '************1111',
+            maskedSecretKey: '********',
+            latestVerificationMessage: 'Cashfree Sandbox verification order created successfully.',
+          },
+          live: {
+            mode: 'Live',
+            environmentAllowed: false,
+            credentialConfigured: true,
+            isVerified: false,
+            hasPendingRotation: false,
+            maskedAppId: '************9999',
+            maskedSecretKey: '********',
+            latestVerificationMessage: null,
+          },
+        },
+      });
+
+    render(
+      <ToastProvider>
+        <PaymentAdministration scope="cms" canEdit settingsOnly />
+      </ToastProvider>
+    );
+
+    expect(await screen.findByText('************1111')).toBeInTheDocument();
+    expect(screen.getByText('Test (Sandbox)')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByLabelText('Cashfree App ID')).toHaveValue('');
+    expect(screen.getByLabelText('Cashfree Secret Key')).toHaveValue('');
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Live (Production)' }));
+    expect(await screen.findByText('************9999')).toBeInTheDocument();
+    expect(screen.getByText(/Development Live Guard Active:/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Test Connection' })).toBeDisabled();
+  });
+
+  test('allows saving Live credentials independently while Test is active, verifying Live when enabled in backend, and requires Live confirmation checkbox to activate', async () => {
+    const initialLiveDisabled = {
+      exists: true,
+      provider: 'Cashfree',
+      merchantName: 'CMS Owner',
+      mode: 'Test',
+      isEnabled: true,
+      kycStatus: 'Approved',
+      providerMerchantAccountId: 'CF_ACC_1',
+      credentialConfigured: true,
+      isCredentialVerified: true,
+      maskedAppId: '************1111',
+      environment: 'Development',
+      allowLiveInDevelopment: true,
+      environmentStatus: {
+        environment: 'Development',
+        allowLiveInDevelopment: true,
+        testAllowed: true,
+        liveAllowed: true,
+        liveVerificationAllowed: true,
+      },
+      modes: {
+        test: {
+          mode: 'Test',
+          environmentAllowed: true,
+          credentialConfigured: true,
+          isVerified: true,
+          maskedAppId: '************1111',
+          maskedSecretKey: '********',
+        },
+        live: {
+          mode: 'Live',
+          environmentAllowed: true,
+          credentialConfigured: false,
+          isVerified: false,
+          maskedAppId: '',
+          maskedSecretKey: '',
+        },
+      },
+    };
+    const afterSaveLive = {
+      ...initialLiveDisabled,
+      modes: {
+        ...initialLiveDisabled.modes,
+        live: {
+          mode: 'Live',
+          environmentAllowed: true,
+          credentialConfigured: true,
+          isVerified: false,
+          maskedAppId: '************8888',
+          maskedSecretKey: '********',
+        },
+      },
+    };
+    const afterVerifyLive = {
+      ...afterSaveLive,
+      mode: 'Live',
+      isEnabled: false,
+      modes: {
+        ...afterSaveLive.modes,
+        live: {
+          ...afterSaveLive.modes.live,
+          isVerified: true,
+          latestVerificationMessage: 'Cashfree Live payment-method eligibility query succeeded.',
+        },
+      },
+    };
+
+    jest.spyOn(api, 'fetchCmsMerchantSettings')
+      .mockResolvedValueOnce(initialLiveDisabled)
+      .mockResolvedValueOnce(afterSaveLive)
+      .mockResolvedValueOnce(afterVerifyLive)
+      .mockResolvedValueOnce({ ...afterVerifyLive, isEnabled: true });
+
+    const saveSpy = jest.spyOn(api, 'saveCmsMerchantSettings')
+      .mockResolvedValueOnce({ message: 'Live credentials staged for verification.' })
+      .mockResolvedValueOnce({ message: 'Merchant updated.', mode: 'Live', isEnabled: true });
+    const testSpy = jest.spyOn(api, 'testMerchantConnection').mockResolvedValueOnce({
+      message: 'Live Cashfree credentials verified.',
+      credentialId: 22,
+      isVerified: true,
+      mode: 'Live',
+    });
+
+    render(
+      <ToastProvider>
+        <PaymentAdministration scope="cms" canEdit settingsOnly />
+      </ToastProvider>
+    );
+
+    await screen.findByText('************1111');
+    fireEvent.click(screen.getByRole('tab', { name: 'Live (Production)' }));
+    expect(screen.getByText(/Live Mode Warning:/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Cashfree App ID'), { target: { value: 'LIVE_APP_8888' } });
+    fireEvent.change(screen.getByLabelText('Cashfree Secret Key'), { target: { value: 'cfsk_ma_prod_secret_8888' } });
+    fireEvent.click(screen.getByLabelText('I confirm these merchant payment details'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save Live credentials (keep Test active)' }));
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({
+        mode: 'Live',
+        isEnabled: false,
+        saveCredentialsOnly: true,
+        appId: 'LIVE_APP_8888',
+        secretKey: 'cfsk_ma_prod_secret_8888',
+      }));
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Test Connection' }));
+    await waitFor(() => {
+      expect(testSpy).toHaveBeenCalledWith(true, { mode: 'Live' });
+    });
+
+    expect(await screen.findByText('Cashfree Live payment-method eligibility query succeeded.')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'Enabled' } });
+    fireEvent.click(screen.getByLabelText('I confirm enabling Live mode for real-money transactions'));
+    fireEvent.click(screen.getByLabelText('I confirm these merchant payment details'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save merchant settings' }));
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenLastCalledWith({
+        merchantName: 'CMS Owner',
+        mode: 'Live',
+        isEnabled: true,
+        confirmLiveMode: true,
+      });
+    });
+  });
 });
