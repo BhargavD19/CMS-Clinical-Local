@@ -2929,12 +2929,24 @@
 
 .rc-patient-modal {
   width: min(930px, calc(100vw - 48px));
-  max-height: none;
+  max-height: calc(100dvh - 40px);
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   padding: 16px;
+  box-sizing: border-box;
+}
+
+.rc-patient-modal .rc-modal-header,
+.rc-patient-modal .rc-modal-actions {
+  flex-shrink: 0;
 }
 
 .rc-patient-modal .rc-form-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   align-items: start;
   gap: 8px 12px;
@@ -3790,7 +3802,7 @@
   .rc-patient-modal {
     width: min(680px, calc(100vw - 24px));
     max-height: calc(100vh - 24px);
-    overflow-y: auto;
+    overflow: hidden;
   }
 
   .rc-patient-modal .rc-form-grid,
