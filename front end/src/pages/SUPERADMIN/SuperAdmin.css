@@ -6864,6 +6864,11 @@ html[data-cms-theme] .content.superadmin-content:has(> .sa-subscription-kpis):no
   border-radius: 999px;
 }
 
+.sa-subscriptions-page > .payment-workspace-tabs {
+  padding-block: 4px 8px;
+  margin-bottom: 6px;
+}
+
 /* Admin Management header must remain completely white in every theme. */
 html[data-cms-theme] .content.superadmin-content:has(.sa-table--admins) .sa-table--admins .sa-table-head,
 html[data-cms-theme] .content.superadmin-content:has(.sa-table--admins) .sa-table--admins .sa-table-head > * {

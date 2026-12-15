@@ -2083,7 +2083,7 @@ const isMedicalReasonWord = (word = "") => {
 
 const validateMedicalVisitReason = (value = "") => {
   const reason = String(value || "").trim();
-  if (!reason) return "Please enter symptoms or disease for the visit.";
+  if (!reason) return "Reason for visit is required.";
 
   const normalizedReason = reason.toLowerCase().replace(/[^a-z0-9\s-]/g, " ").replace(/\s+/g, " ").trim();
   const compactReason = normalizeMedicalPhrase(normalizedReason);
@@ -2959,7 +2959,9 @@ export function PatientBookingWizardPage({ patient = null, visits = [], onRefres
                 </div>
               </div>
               <div className="booking-field-group">
-                <label htmlFor="reason-for-visit">Reason for visit</label>
+                <label htmlFor="reason-for-visit">
+                  Reason for visit <span className="booking-required-mark" aria-hidden="true">*</span>
+                </label>
                 <textarea
                   id="reason-for-visit"
                   rows={4}
@@ -2969,9 +2971,9 @@ export function PatientBookingWizardPage({ patient = null, visits = [], onRefres
                     if (bookingError) setBookingError("");
                   }}
                   placeholder="Fever, cough, knee pain, skin rash..."
-                  className={reasonForVisit && reasonForVisitError ? "is-invalid" : ""}
+                  className={reasonForVisitError ? "is-invalid" : ""}
                 />
-                {reasonForVisit && reasonForVisitError ? <span className="booking-error">{reasonForVisitError}</span> : null}
+                {reasonForVisitError ? <span className="booking-error">{reasonForVisitError}</span> : null}
               </div>
               <div className="booking-payment-panel">
                 <div>
