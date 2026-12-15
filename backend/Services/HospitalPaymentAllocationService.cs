@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Data;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using AuthDemo.Data;
@@ -72,6 +73,136 @@ public sealed class HospitalPaymentAllocationService
     // 4. Invoice balance is insufficient.
     // 5. Manual reconciliation is required.
     // =====================================================
+
+    public sealed record OrderVerificationResult(
+        int StatusCode,
+        string Status,
+        string Message,
+        string? PaymentStatus = null,
+        string? LocalOrderId = null,
+        string? GatewayPaymentId = null,
+        string? Mode = null)
+    {
+        public bool IsAllocated => StatusCode == 200;
+    }
+
+    /// <summary>
+    /// Verifies a Cashfree hospital payment order against the gateway and
+    /// transactionally allocates any unique captured payment onto the invoice.
+    /// </summary>
+    public async Task<OrderVerificationResult> VerifyAndAllocateOrderAsync(
+        HospitalPaymentOrder order,
+        string? paymentId = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (order == null || order.HospitalId <= 0 || order.CashfreeCredentialId is null or <= 0 ||
+            !IsValidVerifyIdentifier(order.GatewayOrderId) || order.Mode is not ("Test" or "Live") ||
+            order.Currency != Currency || order.Amount <= 0m || decimal.Round(order.Amount, 2) != order.Amount)
+        {
+            return new(409, "ReviewRequired", "Invalid original Cashfree order identity.", LocalOrderId: order?.LocalOrderId);
+        }
+
+        if (!string.IsNullOrEmpty(paymentId) && !IsValidVerifyIdentifier(paymentId))
+            return new(400, "BadRequest", "Invalid payment ID.", LocalOrderId: order.LocalOrderId);
+
+        try
+        {
+            if (await _db.HospitalPaymentLinks.AsNoTracking().AnyAsync(l => l.HospitalPaymentOrderId == order.Id, cancellationToken))
+                return new(409, "ReviewRequired", "Use payment link reconciliation for this order.", LocalOrderId: order.LocalOrderId);
+
+            if (order.Status == "Captured")
+            {
+                if ((!string.IsNullOrEmpty(paymentId) && paymentId != order.GatewayPaymentId) ||
+                    !await HasExactOrderAllocationAsync(order, cancellationToken))
+                    return new(409, "ReviewRequired", "Captured order ledger mismatch.", LocalOrderId: order.LocalOrderId);
+
+                return new(200, "AlreadyAllocated", "Payment already verified and allocated.", "Captured",
+                    order.LocalOrderId, order.GatewayPaymentId, order.Mode);
+            }
+
+            if (order.Status == "ReviewRequired")
+                return new(409, "ReviewRequired", "Resolve the existing manual review before allocation.", LocalOrderId: order.LocalOrderId);
+
+            if (order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed"))
+                return new(409, "ReviewRequired", "Unsupported order state.", LocalOrderId: order.LocalOrderId);
+
+            // Always discover all successful attempts; never select one arbitrarily.
+            var payments = await _gateway.FetchOrderPaymentsAsync(order.HospitalId, order.Mode,
+                order.GatewayOrderId!, order.CashfreeCredentialId.Value, cancellationToken);
+            var matches = payments.EnumerateArray().Where(x => ReadJsonText(x, "payment_status") == "SUCCESS").ToList();
+            if (matches.Count == 0)
+                return new(409, "AwaitingPayment", "No successful gateway payment found yet.", LocalOrderId: order.LocalOrderId, Mode: order.Mode);
+            if (matches.Count != 1)
+                return new(409, "ReviewRequired", "Multiple successful gateway payments require review.", LocalOrderId: order.LocalOrderId);
+
+            var discoveredId = ReadJsonText(matches[0], "cf_payment_id");
+            if (!IsValidVerifyIdentifier(discoveredId) ||
+                (!string.IsNullOrEmpty(paymentId) && paymentId != discoveredId) ||
+                (!string.IsNullOrEmpty(order.GatewayPaymentId) && order.GatewayPaymentId != discoveredId))
+                return new(409, "ReviewRequired", "Payment identity mismatch.", LocalOrderId: order.LocalOrderId);
+
+            if (ReadJsonText(matches[0], "payment_currency") != Currency ||
+                !matches[0].TryGetProperty("payment_amount", out var amount) ||
+                amount.ValueKind != JsonValueKind.Number || !amount.TryGetDecimal(out var value) || value != order.Amount)
+                return new(409, "ReviewRequired", "Payment currency or amount mismatch.", LocalOrderId: order.LocalOrderId);
+
+            var allocated = await AllocateOrderAsync(order.HospitalId, order.Id, discoveredId!, cancellationToken);
+            var current = await _db.HospitalPaymentOrders.AsNoTracking().SingleOrDefaultAsync(
+                x => x.Id == order.Id && x.HospitalId == order.HospitalId, cancellationToken);
+            if (current == null || current.GatewayPaymentId != discoveredId ||
+                current.GatewayOrderId != order.GatewayOrderId || current.CashfreeCredentialId != order.CashfreeCredentialId ||
+                current.Amount != order.Amount || current.Mode != order.Mode || current.BillingId != order.BillingId ||
+                current.BranchId != order.BranchId || current.PatientId != order.PatientId ||
+                !await HasExactOrderAllocationAsync(current, cancellationToken))
+                return new(409, "ReviewRequired", "Payment not verified or safely allocated.", LocalOrderId: order.LocalOrderId);
+
+            return new(200, allocated ? "Reconciled" : "AlreadyAllocated", "Payment verified and allocated.",
+                "Captured", order.LocalOrderId, discoveredId, order.Mode);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _db.ChangeTracker.Clear();
+            _logger?.LogError(ex, "Hospital payment verification failed. HospitalId={HospitalId}, OrderId={OrderId}",
+                order.HospitalId, order.Id);
+            return new(502, "ReviewRequired", "Payment verification could not be completed.", LocalOrderId: order.LocalOrderId);
+        }
+    }
+
+    public async Task<bool> HasExactOrderAllocationAsync(HospitalPaymentOrder order, CancellationToken ct = default)
+    {
+        if (!PaymentModePolicy.IsValidMode(order.Mode) || order.Status != "Captured" ||
+            !IsValidVerifyIdentifier(order.GatewayPaymentId) || order.CashfreeCredentialId is null or <= 0 ||
+            order.Currency != Currency)
+            return false;
+
+        var captures = await _db.HospitalPaymentTransactions.AsNoTracking()
+            .Where(x => x.GatewayPaymentId == order.GatewayPaymentId).Take(2).ToListAsync(ct);
+        var ledgers = await _db.BillingPaymentTransactions.AsNoTracking()
+            .Where(x => x.PaymentMethod == Provider && x.ReferenceNumber == order.GatewayPaymentId)
+            .Take(2).ToListAsync(ct);
+        if (captures.Count != 1 || ledgers.Count != 1) return false;
+
+        var c = captures[0];
+        var l = ledgers[0];
+        return c.HospitalId == order.HospitalId && c.HospitalPaymentOrderId == order.Id &&
+            c.HospitalPaymentQrId == null && c.PaymentSource == "Order" && c.Status == "Captured" &&
+            c.GatewayOrderId == order.GatewayOrderId && c.GatewayPaymentId == order.GatewayPaymentId &&
+            c.Mode == order.Mode && c.BillingId == order.BillingId && c.Amount == order.Amount &&
+            c.BillingPaymentTransactionId == l.Id && l.HospitalId == order.HospitalId &&
+            l.BillingId == order.BillingId && l.BranchId == order.BranchId && l.Amount == order.Amount &&
+            l.ReferenceNumber == order.GatewayPaymentId && l.Status == "Paid" && l.PaymentMethod == Provider;
+    }
+
+    private static bool IsValidVerifyIdentifier(string? id) => !string.IsNullOrWhiteSpace(id) &&
+        id.Length <= 150 && id == id.Trim();
+
+    private static string? ReadJsonText(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out var v)) return null;
+        return v.ValueKind == JsonValueKind.String ? v.GetString() :
+            v.ValueKind == JsonValueKind.Number ? v.GetRawText() : null;
+    }
 
     public async Task<bool> AllocateOrderAsync(
         int hospitalId,

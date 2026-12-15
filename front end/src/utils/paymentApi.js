@@ -357,6 +357,7 @@ export const fetchCmsDisputeInbox = query => paymentApi('GET cms/payments/report
 export const fetchCmsSettlements = query => paymentApi('GET cms/payments/reports/settlements', { query });
 export const reconcileCmsSettlement = settlementRecordId => paymentApi('POST cms/payments/reports/settlements/{settlementRecordId}/reconcile', { params: { settlementRecordId } });
 export const createPatientAppointmentPaymentOrder = (appointmentId, idempotencyKey) => paymentApi('POST patient/appointments/{appointmentId}/payment-order', { params: { appointmentId }, body: { idempotencyKey } });
+export const verifyPatientAppointmentPayment = (appointmentId, body = {}) => paymentApi('POST patient/appointments/{appointmentId}/payment-verify', { params: { appointmentId }, body });
 export const testMerchantConnection = (cms, body) => paymentApi('POST ' + (cms ? 'cms-owner' : 'hospital') + '/payment-settings/test-connection', { body });
 export const resendPurchaseCredentials = id => paymentApi('POST superadmin/pending-admin-creations/{id}/resend-credentials', { params: { id } });
 

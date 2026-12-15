@@ -1332,6 +1332,12 @@ export const PAYMENT_API_CONTRACTS = {
       "idempotencyKey"
     ]
   },
+  "POST patient/appointments/{appointmentId}/payment-verify": {
+    "method": "POST",
+    "path": "patient/appointments/{appointmentId}/payment-verify",
+    "auth": "patient",
+    "query": []
+  },
   "POST hospital-payments/refunds/reconcile": {
     "method": "POST",
     "path": "hospital-payments/refunds/reconcile",

@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace AuthDemo.Controllers;
 
@@ -30,6 +31,15 @@ public sealed class PatientAppointmentPaymentsController : ControllerBase
     {
         [Required, StringLength(100)]
         public string IdempotencyKey { get; set; } = "";
+    }
+
+    public sealed class VerifyPaymentDto
+    {
+        [StringLength(100)]
+        public string? LocalOrderId { get; set; }
+
+        [StringLength(150)]
+        public string? CashfreePaymentId { get; set; }
     }
 
     private string? PatientEmail => User.FindFirstValue(ClaimTypes.Email)
@@ -57,31 +67,91 @@ public sealed class PatientAppointmentPaymentsController : ControllerBase
         return patients.Count == 1 ? patients[0] : null;
     }
 
-    // Existing read-only response fields are preserved.
-    [HttpGet("{appointmentId:int}/payment-status")]
-    public async Task<IActionResult> GetPaymentStatus(
-        int appointmentId, CancellationToken cancellationToken)
+    private async Task<(bool Reconciled, HospitalPaymentAllocationService.OrderVerificationResult? Outcome)>
+        ReconcileOpenAppointmentAttemptsAsync(
+            int hospitalId,
+            int patientId,
+            int appointmentId,
+            string? preferredLocalOrderId,
+            string? paymentId,
+            HospitalPaymentAllocationService? allocation,
+            ILogger<PatientAppointmentPaymentsController>? logger,
+            CancellationToken ct)
     {
-        Response.Headers["Cache-Control"] = "no-store";
-        if (appointmentId <= 0)
-            return BadRequest(new { message = "Invalid appointment ID." });
+        if (allocation == null)
+            return (false, null);
 
-        var patient = await GetPatientAsync(cancellationToken);
-        if (patient == null || patient.HospitalId is null or <= 0)
-            return Unauthorized(new { message = "Patient authentication required." });
+        var openAttempts = await _db.PatientAppointmentPayments.AsNoTracking()
+            .Where(p => p.AppointmentId == appointmentId && p.PatientId == patientId &&
+                p.HospitalId == hospitalId && !p.AllocationCompleted && !p.RequiresManualReview &&
+                p.Provider == "Cashfree" && p.HospitalLocalOrderId != null &&
+                (p.Status == PatientAppointmentPayment.StatusCreating ||
+                 p.Status == PatientAppointmentPayment.StatusPending ||
+                 p.Status == PatientAppointmentPayment.StatusExpired ||
+                 p.Status == PatientAppointmentPayment.StatusFailed))
+            .OrderByDescending(p => p.CreatedAt).ThenByDescending(p => p.Id)
+            .Take(5)
+            .ToListAsync(ct);
 
-        var hospitalId = patient.HospitalId.Value;
-        var appointment = await _db.Appointments.AsNoTracking().FirstOrDefaultAsync(
-            a => a.Id == appointmentId && a.PatientId == patient.Id &&
-                a.HospitalId == hospitalId, cancellationToken);
-        if (appointment == null)
-            return NotFound(new { message = "Appointment not found." });
+        if (openAttempts.Count == 0)
+            return (false, null);
 
+        if (!string.IsNullOrWhiteSpace(preferredLocalOrderId))
+        {
+            var normalizedPreferred = preferredLocalOrderId.Trim();
+            openAttempts = openAttempts
+                .OrderByDescending(p => string.Equals(p.HospitalLocalOrderId, normalizedPreferred, StringComparison.Ordinal))
+                .ThenByDescending(p => p.CreatedAt)
+                .ThenByDescending(p => p.Id)
+                .ToList();
+        }
+
+        HospitalPaymentAllocationService.OrderVerificationResult? lastOutcome = null;
+        foreach (var attempt in openAttempts)
+        {
+            var order = await _db.HospitalPaymentOrders.AsNoTracking().SingleOrDefaultAsync(
+                o => o.LocalOrderId == attempt.HospitalLocalOrderId &&
+                     o.HospitalId == hospitalId && o.PatientId == patientId &&
+                     o.BillingId == attempt.BillingId, ct);
+            if (order == null)
+                continue;
+
+            try
+            {
+                var usePaymentId = string.IsNullOrWhiteSpace(preferredLocalOrderId) ||
+                    string.Equals(attempt.HospitalLocalOrderId, preferredLocalOrderId.Trim(), StringComparison.Ordinal)
+                    ? paymentId
+                    : null;
+                var outcome = await allocation.VerifyAndAllocateOrderAsync(order, usePaymentId, ct);
+                lastOutcome = outcome;
+                if (outcome.IsAllocated)
+                    return (true, outcome);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(ex,
+                    "Passive Cashfree reconciliation failed for AppointmentId={AppointmentId}, LocalOrderId={LocalOrderId}",
+                    appointmentId, order.LocalOrderId);
+            }
+        }
+
+        return (false, lastOutcome);
+    }
+
+    private async Task<object> BuildPaymentStatusPayloadAsync(
+        int hospitalId,
+        Patient patient,
+        Appointment appointment,
+        string statusSource,
+        HospitalPaymentAllocationService.OrderVerificationResult? outcome,
+        CancellationToken ct)
+    {
         var attempts = await _db.PatientAppointmentPayments.AsNoTracking()
             .Where(p => p.AppointmentId == appointment.Id && p.PatientId == patient.Id &&
                 p.HospitalId == hospitalId)
             .OrderByDescending(p => p.CreatedAt).ThenByDescending(p => p.Id)
-            .ToListAsync(cancellationToken);
+            .ToListAsync(ct);
 
         // NotMapped model properties must be evaluated after materialization.
         // These flags describe stored evidence, not a fresh gateway verification.
@@ -106,19 +176,130 @@ public sealed class PatientAppointmentPaymentsController : ControllerBase
             realPaymentConfirmed = p.HasConfirmedLiveAllocation
         }).ToList();
 
-        return Ok(new
+        var hasConfirmed = attempts.Any(p => p.HasConfirmedAllocation) ||
+            string.Equals(appointment.PaymentStatus, "Paid", StringComparison.OrdinalIgnoreCase);
+
+        decimal? outstandingAmount = null;
+        var opBill = await _db.Billings.AsNoTracking()
+            .Where(b => b.HospitalId == hospitalId && b.PatientId == patient.Id &&
+                b.AppointmentId == appointment.Id && b.BillingType == "OP")
+            .OrderByDescending(b => b.Id)
+            .FirstOrDefaultAsync(ct);
+        if (opBill != null)
+        {
+            var paid = await _db.BillingPaymentTransactions.AsNoTracking()
+                .Where(t => t.HospitalId == hospitalId && t.BillingId == opBill.Id && t.Status == "Paid")
+                .SumAsync(t => (decimal?)t.Amount, ct) ?? 0m;
+            var refunded = await _db.HospitalPaymentRefunds.AsNoTracking()
+                .Where(r => r.HospitalId == hospitalId && r.BillingId == opBill.Id &&
+                    (r.Status == "processed" || r.Status == "SUCCESS"))
+                .SumAsync(r => (decimal?)r.Amount, ct) ?? 0m;
+            outstandingAmount = Math.Max(0m, opBill.TotalAmount - Math.Max(0m, paid - refunded));
+        }
+
+        return new
         {
             appointmentId = appointment.Id,
             appointmentStatus = appointment.Status,
             paymentStatus = appointment.PaymentStatus,
             consultationFee = appointment.ConsultationFee,
+            outstandingAmount,
+            mode = attempts.FirstOrDefault()?.Mode,
             paymentMode = appointment.PaymentMode,
             paymentAttempts,
             hasConfirmedCashfreeAllocation = attempts.Any(p => p.HasConfirmedAllocation),
             hasConfirmedSandboxAllocation = attempts.Any(p => p.HasConfirmedTestAllocation),
             hasConfirmedLiveAllocation = attempts.Any(p => p.HasConfirmedLiveAllocation),
-            statusSource = "LocalDatabase"
-        });
+            isAllocated = hasConfirmed,
+            allocationStatus = hasConfirmed ? "Allocated" : "Pending",
+            verificationStatus = outcome?.Status,
+            awaitingPayment = outcome?.Status == "AwaitingPayment",
+            statusSource
+        };
+    }
+
+    // Existing read-only response fields are preserved.
+    [HttpGet("{appointmentId:int}/payment-status")]
+    public async Task<IActionResult> GetPaymentStatus(
+        int appointmentId,
+        CancellationToken cancellationToken,
+        [FromServices] HospitalPaymentAllocationService? allocation = null,
+        [FromServices] ILogger<PatientAppointmentPaymentsController>? logger = null)
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (appointmentId <= 0)
+            return BadRequest(new { message = "Invalid appointment ID." });
+
+        var patient = await GetPatientAsync(cancellationToken);
+        if (patient == null || patient.HospitalId is null or <= 0)
+            return Unauthorized(new { message = "Patient authentication required." });
+
+        var hospitalId = patient.HospitalId.Value;
+        var appointment = await _db.Appointments.AsNoTracking().FirstOrDefaultAsync(
+            a => a.Id == appointmentId && a.PatientId == patient.Id &&
+                a.HospitalId == hospitalId, cancellationToken);
+        if (appointment == null)
+            return NotFound(new { message = "Appointment not found." });
+
+        var (reconciled, outcome) = await ReconcileOpenAppointmentAttemptsAsync(
+            hospitalId, patient.Id, appointmentId, null, null, allocation, logger, cancellationToken);
+        if (reconciled)
+        {
+            appointment = await _db.Appointments.AsNoTracking().FirstAsync(
+                a => a.Id == appointmentId && a.PatientId == patient.Id &&
+                    a.HospitalId == hospitalId, cancellationToken);
+        }
+
+        return Ok(await BuildPaymentStatusPayloadAsync(
+            hospitalId, patient, appointment,
+            reconciled ? "GatewayVerified" : "LocalDatabase",
+            outcome, cancellationToken));
+    }
+
+    [HttpPost("{appointmentId:int}/payment-verify")]
+    public async Task<IActionResult> VerifyPayment(
+        int appointmentId,
+        [FromBody] VerifyPaymentDto? dto,
+        [FromServices] HospitalPaymentAllocationService allocation,
+        [FromServices] ILogger<PatientAppointmentPaymentsController> logger,
+        CancellationToken cancellationToken)
+    {
+        Response.Headers["Cache-Control"] = "no-store";
+        if (appointmentId <= 0)
+            return BadRequest(new { message = "Invalid appointment ID." });
+
+        var hospitalId = HospitalId;
+        if (!hospitalId.HasValue)
+            return Unauthorized(new { message = "Hospital-scoped patient authentication required." });
+        var patient = await GetPatientAsync(cancellationToken);
+        if (patient == null || patient.HospitalId != hospitalId.Value)
+            return Unauthorized(new { message = "Patient authentication required." });
+
+        var appointment = await _db.Appointments.AsNoTracking().FirstOrDefaultAsync(
+            a => a.Id == appointmentId && a.PatientId == patient.Id &&
+                a.HospitalId == hospitalId.Value, cancellationToken);
+        if (appointment == null)
+            return NotFound(new { message = "Appointment not found." });
+
+        var (reconciled, outcome) = await ReconcileOpenAppointmentAttemptsAsync(
+            hospitalId.Value, patient.Id, appointmentId,
+            dto?.LocalOrderId, dto?.CashfreePaymentId, allocation, logger, cancellationToken);
+
+        appointment = await _db.Appointments.AsNoTracking().FirstAsync(
+            a => a.Id == appointmentId && a.PatientId == patient.Id &&
+                a.HospitalId == hospitalId.Value, cancellationToken);
+
+        if (outcome != null && outcome.StatusCode == 502)
+            return StatusCode(502, new { status = outcome.Status, message = outcome.Message });
+        if (outcome != null && outcome.StatusCode == 400)
+            return BadRequest(new { message = outcome.Message });
+        if (outcome != null && outcome.StatusCode == 409 && outcome.Status == "ReviewRequired")
+            return Conflict(new { status = outcome.Status, message = outcome.Message });
+
+        return Ok(await BuildPaymentStatusPayloadAsync(
+            hospitalId.Value, patient, appointment,
+            reconciled ? "GatewayVerified" : "GatewayChecked",
+            outcome, cancellationToken));
     }
 
     // The amount and merchant are resolved by the shared hospital order service.

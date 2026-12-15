@@ -462,91 +462,33 @@ public sealed class HospitalPaymentsController : ControllerBase
         return await VerifyOrderAsync(order, dto.CashfreePaymentId, ct);
     }
 
-    // New QR payments are order-backed. Never allocate a standalone QR ledger.
-    private async Task<bool> HasExactAllocationAsync(HospitalPaymentOrder order, CancellationToken ct)
-    {
-        if (!PaymentModePolicy.IsValidMode(order.Mode) || order.Status != "Captured" || !ValidId(order.GatewayPaymentId) ||
-            order.CashfreeCredentialId is null or <= 0 || order.Currency != "INR") return false;
-        var captures = await _db.HospitalPaymentTransactions.AsNoTracking()
-            .Where(x => x.GatewayPaymentId == order.GatewayPaymentId).Take(2).ToListAsync(ct);
-        var ledgers = await _db.BillingPaymentTransactions.AsNoTracking()
-            .Where(x => x.PaymentMethod == "Cashfree" && x.ReferenceNumber == order.GatewayPaymentId)
-            .Take(2).ToListAsync(ct);
-        if (captures.Count != 1 || ledgers.Count != 1) return false;
-        var c = captures[0]; var l = ledgers[0];
-        return c.HospitalId == order.HospitalId && c.HospitalPaymentOrderId == order.Id &&
-            c.HospitalPaymentQrId == null && c.PaymentSource == "Order" && c.Status == "Captured" &&
-            c.GatewayOrderId == order.GatewayOrderId && c.GatewayPaymentId == order.GatewayPaymentId &&
-            c.Mode == order.Mode && c.BillingId == order.BillingId && c.Amount == order.Amount &&
-            c.BillingPaymentTransactionId == l.Id && l.HospitalId == order.HospitalId &&
-            l.BillingId == order.BillingId && l.BranchId == order.BranchId && l.Amount == order.Amount &&
-            l.ReferenceNumber == order.GatewayPaymentId && l.Status == "Paid" && l.PaymentMethod == "Cashfree";
-    }
-
     private static bool ValidId(string? id) => !string.IsNullOrWhiteSpace(id) &&
         id.Length <= 150 && id == id.Trim();
 
+    private Task<bool> HasExactAllocationAsync(HospitalPaymentOrder order, CancellationToken ct) =>
+        _allocationService.HasExactOrderAllocationAsync(order, ct);
+
     private async Task<IActionResult> VerifyOrderAsync(HospitalPaymentOrder order, string? paymentId, CancellationToken ct)
     {
-        if (order.HospitalId <= 0 || order.CashfreeCredentialId is null or <= 0 ||
-            !ValidId(order.GatewayOrderId) || order.Mode is not ("Test" or "Live") ||
-            order.Currency != "INR" || order.Amount <= 0m || decimal.Round(order.Amount, 2) != order.Amount)
-            return Conflict(new { status = "ReviewRequired", message = "Invalid original Cashfree order identity." });
-        if (!string.IsNullOrEmpty(paymentId) && !ValidId(paymentId)) return BadRequest(new { message = "Invalid payment ID." });
-        try
+        var result = await _allocationService.VerifyAndAllocateOrderAsync(order, paymentId, ct);
+        return result.StatusCode switch
         {
-            if (await _db.HospitalPaymentLinks.AsNoTracking().AnyAsync(l => l.HospitalPaymentOrderId == order.Id, ct))
-                return Conflict(new { status = "ReviewRequired", message = "Use payment link reconciliation for this order." });
-            if (order.Status == "Captured")
+            200 => Ok(new
             {
-                if ((!string.IsNullOrEmpty(paymentId) && paymentId != order.GatewayPaymentId) ||
-                    !await HasExactAllocationAsync(order, ct))
-                    return Conflict(new { status = "ReviewRequired", message = "Captured order ledger mismatch." });
-                return Ok(new { status = "AlreadyAllocated", paymentStatus = "Captured", order.LocalOrderId, gatewayPaymentId = order.GatewayPaymentId, order.Mode, isSandbox = order.Mode == "Test", paymentConfirmed = true, financialAllocationCompleted = true, realPaymentConfirmed = order.Mode == "Live" });
-            }
-            if (order.Status == "ReviewRequired")
-                return Conflict(new { status = "ReviewRequired", message = "Resolve the existing manual review before allocation." });
-            if (order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed"))
-                return Conflict(new { status = "ReviewRequired", message = "Unsupported order state." });
-
-            // Always discover all successful attempts; never select one arbitrarily.
-            var payments = await _gateway.FetchOrderPaymentsAsync(order.HospitalId, order.Mode,
-                order.GatewayOrderId!, order.CashfreeCredentialId.Value, ct);
-            var matches = payments.EnumerateArray().Where(x => Value(x, "payment_status") == "SUCCESS").ToList();
-            if (matches.Count == 0)
-                return Conflict(new { status = "AwaitingPayment", message = "No successful gateway payment found yet." });
-            if (matches.Count != 1)
-                return Conflict(new { status = "ReviewRequired", message = "Multiple successful gateway payments require review." });
-            var discoveredId = Value(matches[0], "cf_payment_id");
-            if (!ValidId(discoveredId) || (!string.IsNullOrEmpty(paymentId) && paymentId != discoveredId) ||
-                (!string.IsNullOrEmpty(order.GatewayPaymentId) && order.GatewayPaymentId != discoveredId))
-                return Conflict(new { status = "ReviewRequired", message = "Payment identity mismatch." });
-            if (Value(matches[0], "payment_currency") != "INR" ||
-                !matches[0].TryGetProperty("payment_amount", out var amount) ||
-                amount.ValueKind != JsonValueKind.Number || !amount.TryGetDecimal(out var value) || value != order.Amount)
-                return Conflict(new { status = "ReviewRequired", message = "Payment currency or amount mismatch." });
-
-            // Both modes use the same allocator. It independently verifies the
-            // payment and enforces server-side financial environment isolation.
-            // The allocator independently verifies Cashfree and locks the invoice.
-            var allocated = await _allocationService.AllocateOrderAsync(order.HospitalId, order.Id, discoveredId!, ct);
-            var current = await _db.HospitalPaymentOrders.AsNoTracking().SingleOrDefaultAsync(
-                x => x.Id == order.Id && x.HospitalId == order.HospitalId, ct);
-            if (current == null || current.GatewayPaymentId != discoveredId ||
-                current.GatewayOrderId != order.GatewayOrderId || current.CashfreeCredentialId != order.CashfreeCredentialId ||
-                current.Amount != order.Amount || current.Mode != order.Mode || current.BillingId != order.BillingId ||
-                current.BranchId != order.BranchId || current.PatientId != order.PatientId ||
-                !await HasExactAllocationAsync(current, ct))
-                return Conflict(new { status = "ReviewRequired", message = "Payment not verified or safely allocated." });
-            return Ok(new { status = allocated ? "Reconciled" : "AlreadyAllocated", paymentStatus = "Captured", order.LocalOrderId, gatewayPaymentId = discoveredId, order.Mode, isSandbox = order.Mode == "Test", paymentConfirmed = true, financialAllocationCompleted = true, realPaymentConfirmed = order.Mode == "Live" });
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex)
-        {
-            _db.ChangeTracker.Clear();
-            _logger.LogError(ex, "Hospital payment verification failed. HospitalId={HospitalId}, OrderId={OrderId}", order.HospitalId, order.Id);
-            return StatusCode(502, new { status = "ReviewRequired", message = "Payment verification could not be completed." });
-        }
+                status = result.Status,
+                paymentStatus = result.PaymentStatus,
+                order.LocalOrderId,
+                gatewayPaymentId = result.GatewayPaymentId,
+                order.Mode,
+                isSandbox = order.Mode == "Test",
+                paymentConfirmed = true,
+                financialAllocationCompleted = true,
+                realPaymentConfirmed = order.Mode == "Live"
+            }),
+            400 => BadRequest(new { message = result.Message }),
+            502 => StatusCode(502, new { status = result.Status, message = result.Message }),
+            _ => Conflict(new { status = result.Status, message = result.Message })
+        };
     }
 
     [AllowAnonymous]
