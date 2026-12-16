@@ -74,10 +74,8 @@ public class HospitalPaymentSettingsController : ControllerBase
     private bool IsFinancialEnvironmentAllowed(string mode) =>
         PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);
 
-    // Hospital ownership must be verified separately
-    // from the Admin role.
-    // Configure:
-    // MerchantOwners:Hospitals:<hospitalId>:UserId
+    // Verify active Admin belongs to an active hospital, and enforce any explicit
+    // MerchantOwners:Hospitals:<hospitalId>:UserId restriction when configured.
     private async Task<int?> GetOwnedHospitalIdAsync(CancellationToken ct)
     {
         if (!int.TryParse(
@@ -99,14 +97,21 @@ public class HospitalPaymentSettingsController : ControllerBase
         if (hospitalId <= 0)
             return null;
 
-        var ownerKey =
-            $"MerchantOwners:Hospitals:{hospitalId}:UserId";
-
-        if (!int.TryParse(
-            _configuration[ownerKey], out var ownerId))
+        if (!await _db.Hospitals.AsNoTracking()
+                .AnyAsync(x => x.Id == hospitalId && x.IsActive, ct))
             return null;
 
-        return ownerId == userId ? hospitalId : null;
+        var ownerKey =
+            $"MerchantOwners:Hospitals:{hospitalId}:UserId";
+        var configuredOwner = _configuration[ownerKey];
+        if (!string.IsNullOrWhiteSpace(configuredOwner))
+        {
+            return int.TryParse(configuredOwner, out var ownerId) && ownerId == userId
+                ? hospitalId
+                : null;
+        }
+
+        return hospitalId;
     }
 
     private IQueryable<CashfreeMerchantCredential> Credentials(int hospitalId) => _db.CashfreeMerchantCredentials

@@ -79,6 +79,7 @@ function MerchantSettings({ cms, canEdit, settingsVersion = 0, onModeChange }) {
   const [loaded, setLoaded] = useState(false);
   const [savedSettings, setSavedSettings] = useState(null);
   const [savedError, setSavedError] = useState('');
+  const [subscriptionRequired, setSubscriptionRequired] = useState(false);
   const [confirmedSettings, setConfirmedSettings] = useState(false);
   const [confirmedLiveMode, setConfirmedLiveMode] = useState(false);
   const [connectionMessage, setConnectionMessage] = useState('');
@@ -126,13 +127,18 @@ function MerchantSettings({ cms, canEdit, settingsVersion = 0, onModeChange }) {
   };
   useEffect(() => {
     let active = true;
-    setSavedSettings(null); setSavedError(''); setConnectionMessage(''); setConfirmedLiveMode(false);
+    setSavedSettings(null); setSavedError(''); setSubscriptionRequired(false); setConnectionMessage(''); setConfirmedLiveMode(false);
     Promise.resolve().then(() => cms ? api.fetchCmsMerchantSettings() : api.fetchHospitalMerchantSettings()).then(response => {
       const saved = readSavedSettings(response);
       if (active) applySavedSettings(saved, false);
-    }).catch(failure => { if (active) setSavedError(failure.status === 403
-      ? 'Your account does not have permission to manage merchant settings. Contact your platform administrator.'
-      : failure.message || 'Saved merchant settings are unavailable. Use Load merchant settings to retry.'); });
+    }).catch(failure => {
+      if (!active) return;
+      const genericHttp = !failure?.message || /^Request failed \(\d+\)\.?$/i.test(failure.message);
+      setSubscriptionRequired(Boolean(failure?.payload?.subscriptionRequired));
+      setSavedError(failure?.status === 403 && genericHttp
+        ? 'Your account does not have permission to manage merchant settings. Contact your platform administrator.'
+        : failure?.message || 'Saved merchant settings are unavailable. Use Load merchant settings to retry.');
+    });
     return () => { active = false; };
   }, [cms]);
   const refreshSavedSettings = async (preserveSelectedMode = false) => {
@@ -141,8 +147,14 @@ function MerchantSettings({ cms, canEdit, settingsVersion = 0, onModeChange }) {
       const saved = readSavedSettings(response);
       applySavedSettings(saved, preserveSelectedMode);
       setSavedError('');
+      setSubscriptionRequired(false);
       return true;
-    } catch (failure) { setSavedSettings(null); setLoaded(false); setSavedError(failure.message || 'Saved details could not be reloaded. Refresh before submitting again.'); return false; }
+    } catch (failure) {
+      setSavedSettings(null); setLoaded(false);
+      setSubscriptionRequired(Boolean(failure?.payload?.subscriptionRequired));
+      setSavedError(failure?.message || 'Saved details could not be reloaded. Refresh before submitting again.');
+      return false;
+    }
   };
   useEffect(() => {
     if (settingsVersion > 0) void refreshSavedSettings(true);
@@ -186,9 +198,11 @@ function MerchantSettings({ cms, canEdit, settingsVersion = 0, onModeChange }) {
     !blockedByOtherActiveMode &&
     !replacingCredentials
   );
-  const enableBlockers = !savedSettings?.exists
-    ? ['Save merchant settings first.']
-    : [
+  const enableBlockers = !savedSettings
+    ? [savedError || 'Click "Reload merchant settings" to load saved configuration.']
+    : !savedSettings.exists
+      ? ['Create merchant settings first.']
+      : [
       ...(replacingCredentials ? ['Save the newly entered App ID and Secret Key first (new credentials must be verified before enabling).'] : []),
       ...(blockedByOtherActiveMode ? [`Disable currently active ${savedSettings.mode} payments first before switching to ${selectedMode} mode.`] : []),
       ...(!selectedEnvAllowed ? [`${selectedMode} mode is disabled on the backend (Payments:AllowLiveInDevelopment is false).`] : []),
@@ -217,7 +231,7 @@ function MerchantSettings({ cms, canEdit, settingsVersion = 0, onModeChange }) {
     const data = unwrapPaymentData(response);
     const saved = data?.settings ?? data?.merchantSettings ?? data;
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Merchant settings were not returned in a supported format.');
-    applySavedSettings(readSavedSettings(response), false); setSavedError('');
+    applySavedSettings(readSavedSettings(response), false); setSavedError(''); setSubscriptionRequired(false);
     setConfirmedSettings(false); setConfirmedLiveMode(false);
     return response;
   });
@@ -363,7 +377,16 @@ function MerchantSettings({ cms, canEdit, settingsVersion = 0, onModeChange }) {
         )}
         <label className="payment-api-check"><input type="checkbox" checked={confirmedSettings} onChange={event => setConfirmedSettings(event.target.checked)} />I confirm these merchant payment details</label>
         <div className="payment-api-actions">
-          {savedSettings?.exists === false ? <button type="button" disabled={!canEdit || request.busy || !confirmedSettings} onClick={create}>Create merchant settings</button> : savedSettings?.exists === true ? <button type="submit" disabled={!canEdit || request.busy || !loaded || !confirmedSettings}>Save merchant settings</button> : null}
+          {savedSettings?.exists === false ? (
+            <button type="button" disabled={!canEdit || request.busy || !confirmedSettings} onClick={create}>Create merchant settings</button>
+          ) : savedSettings?.exists === true ? (
+            <button type="submit" disabled={!canEdit || request.busy || !loaded || !confirmedSettings}>Save merchant settings</button>
+          ) : (
+            <>
+              <button type="button" disabled={request.busy} onClick={load}>Reload merchant settings</button>
+              {savedError && <p role="alert">{savedError}{subscriptionRequired ? ' Complete your clinic subscription payment on the Subscription page first.' : ''}</p>}
+            </>
+          )}
           {savedSettings?.exists === true && replacingCredentials && (
             <button type="button" disabled={!canEdit || request.busy || !confirmedSettings || !form.appId.trim() || !form.secretKey} onClick={saveModeCredentialsOnly}>
               {isDifferentFromActive ? `Save ${selectedMode} credentials (keep ${savedSettings.mode} active)` : `Save ${selectedMode} credentials`}
