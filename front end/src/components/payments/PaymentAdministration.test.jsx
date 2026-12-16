@@ -617,4 +617,49 @@ describe('PaymentAdministration (hospital merchant verification)', () => {
       confirmLiveMode: true,
     }));
   });
+
+  test('shows reload action and error alert instead of hiding submit area when initial merchant settings load fails', async () => {
+    const fetchSpy = jest.spyOn(api, 'fetchHospitalMerchantSettings')
+      .mockRejectedValueOnce(Object.assign(new Error('Your account does not have permission.'), { status: 403 }))
+      .mockResolvedValueOnce({
+        exists: false,
+        hospitalId: 2,
+        provider: 'Cashfree',
+        merchantName: 'Hospital Owner',
+        mode: 'Test',
+        isEnabled: false,
+        credentialConfigured: false,
+      });
+
+    render(
+      <ToastProvider>
+        <PaymentAdministration scope="hospital" canEdit settingsOnly />
+      </ToastProvider>
+    );
+
+    const reloadBtn = await screen.findByRole('button', { name: 'Reload merchant settings' });
+    expect(reloadBtn).toBeInTheDocument();
+    fireEvent.click(reloadBtn);
+
+    expect(await screen.findByRole('button', { name: 'Create merchant settings' })).toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  test('displays specific subscriptionRequired 403 message instead of generic permission error', async () => {
+    jest.spyOn(api, 'fetchHospitalMerchantSettings').mockRejectedValueOnce(
+      Object.assign(new Error('Activate or renew the clinic subscription to access operational APIs.'), {
+        status: 403,
+        payload: { subscriptionRequired: true, message: 'Activate or renew the clinic subscription to access operational APIs.' },
+      })
+    );
+
+    render(
+      <ToastProvider>
+        <PaymentAdministration scope="hospital" canEdit settingsOnly />
+      </ToastProvider>
+    );
+
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts[0]).toHaveTextContent(/Activate or renew the clinic subscription to access operational APIs\./i);
+  });
 });
